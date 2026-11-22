@@ -5,6 +5,7 @@
 """
 import asyncio
 import json
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -244,11 +245,16 @@ async def collect(days: int | None = COLLECT_WINDOW_DAYS) -> dict:
     counts = await asyncio.gather(*(one_account(a, g) for a, g in by_account.items()))
     saved = sum(counts)
     print(f"[stats] {len(targets)}개 중 {saved}개 지표를 저장했습니다.")
+    invalidate()
     return {"targets": len(targets), "saved": saved}
 
 
 # ── 집계 ────────────────────────────────────────────────────
 def summary(days: int | None = 30) -> dict:
+    return _cached(("summary", days), lambda: _summary(days))
+
+
+def _summary(days: int | None = 30) -> dict:
     """성과 화면에 필요한 값을 한 번에 만든다."""
     since = time.time() - days * 86400 if days else None
     targets = db.published_targets(since)
@@ -478,6 +484,31 @@ UPLOAD_LISTERS = {
 
 WEEKLY_WEEKS = 12
 
+# ── 집계 결과 재사용 ─────────────────────────────────────────
+# 지표는 6시간마다 한 번 들어온다. 그런데 화면을 열 때마다 매번 처음부터
+# 다시 세고 있었다. 한 번 센 결과를 들고 있다가, 자료가 바뀔 때 버린다.
+CACHE_TTL_SEC = 120
+_cache: dict = {}
+_cache_lock = threading.Lock()
+
+
+def invalidate() -> None:
+    """자료가 바뀌었으니 다음엔 다시 세게 한다."""
+    with _cache_lock:
+        _cache.clear()
+
+
+def _cached(key, build):
+    now = time.time()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    value = build()
+    with _cache_lock:
+        _cache[key] = (now + CACHE_TTL_SEC, value)
+    return value
+
 
 async def collect_uploads(weeks: int = WEEKLY_WEEKS) -> dict:
     """연결된 모든 채널에서 '실제로 올라가 있는 영상' 목록을 받아 저장한다."""
@@ -503,6 +534,7 @@ async def collect_uploads(weeks: int = WEEKLY_WEEKS) -> dict:
     # 버튼을 누르지 않아도 화면에서 볼 수 있게 마지막 결과를 남긴다.
     db.set_setting(UPLOAD_RESULT_KEY, json.dumps(
         {"at": time.time(), "saved": saved, "failed": failed}, ensure_ascii=False))
+    invalidate()
     return {"saved": saved, "failed": failed}
 
 
@@ -524,6 +556,10 @@ def _week_start(ts: float) -> float:
 
 
 def weekly(weeks: int = WEEKLY_WEEKS) -> dict:
+    return _cached(("weekly", weeks), lambda: _weekly(weeks))
+
+
+def _weekly(weeks: int = WEEKLY_WEEKS) -> dict:
     """주차별로 올린 영상 수·게시 수를 센다.
 
     채널에서 받아온 목록이 기준이라 유튜브에 직접 올린 것도 함께 잡힌다.

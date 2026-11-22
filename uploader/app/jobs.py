@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import db
+from . import db, stats
 from .config import UPLOAD_DIR, demo_platform
 from .platforms import facebook, instagram, instagram_login, tiktok, youtube
 from .platforms.base import Progress, PublishError, PublishResult
@@ -365,6 +365,7 @@ async def run_job(job_id: str) -> None:
         results = await _run_targets(job, targets)
 
     db.set_job_status(job_id, _job_status(results))
+    stats.invalidate()      # 새로 올렸으니 성과 집계를 다시 세게 한다
 
     # 재시도가 남아 있으면 원본을 지우지 않는다(다시 보낼 때 필요).
     if not db.has_pending_retry(job_id) and delete_after_publish():
