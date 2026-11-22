@@ -308,7 +308,6 @@ def summary(days: int | None = 30) -> dict:
         "by_platform": rows(by_platform),
         "by_account": rows(by_account),
         "videos": videos[:50],
-        "daily": list(reversed(db.stats_by_day(30))),
         "fetched_at": fetched or None,
         "measured": sum(1 for v in videos if v["has_stat"]),
     }

@@ -467,7 +467,7 @@ async def meta_data_deletion() -> dict:
 
 # 지금 서버에서 돌고 있는 코드가 어느 버전인지.
 # APP_VERSION 은 배포가 반영됐는지 눈으로 확인하려고 손으로 올리는 값이다.
-APP_VERSION = "2026-11-10-주간집계경량화"
+APP_VERSION = "2026-11-22-서버안막히게"
 BUILD_COMMIT = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "")[:7]
 BUILD_STARTED = time.time()
 
@@ -478,7 +478,7 @@ async def healthz() -> dict:
 
 
 @app.get("/api/version")
-async def version() -> dict:
+def version() -> dict:
     return {
         "version": APP_VERSION,
         "commit": BUILD_COMMIT or "-",
@@ -493,7 +493,7 @@ class RetentionIn(BaseModel):
 
 
 @app.get("/api/storage")
-async def get_storage() -> dict:
+def get_storage() -> dict:
     disk = jobs.disk_usage()
     files = [p for p in Path(UPLOAD_DIR).glob("*") if p.is_file()]
     return {
@@ -613,7 +613,7 @@ ENV_KEYS = {
 
 # ── 플랫폼 / 계정 ────────────────────────────────────────────
 @app.get("/api/platforms")
-async def get_platforms() -> dict:
+def get_platforms() -> dict:
     accounts = db.list_accounts()
     out = []
     for key in PLATFORM_ORDER:
@@ -929,7 +929,7 @@ def _clean_set(payload: SetIn) -> tuple[str, list[str], str, str]:
 
 
 @app.get("/api/sets")
-async def get_sets() -> dict:
+def get_sets() -> dict:
     return {"sets": db.list_sets()}
 
 
@@ -1468,7 +1468,7 @@ def _timed(fn):
 
 
 @app.get("/api/stats")
-async def get_stats(days: int = 30) -> dict:
+def get_stats(days: int = 30) -> dict:
     """성과 요약 — 조회수·시청시간 집계."""
     return _timed(lambda: stats.summary(days if days > 0 else None))
 
@@ -1486,13 +1486,13 @@ async def refresh_stats(days: int = stats.COLLECT_WINDOW_DAYS) -> dict:
 
 
 @app.get("/api/stats/weekly")
-async def weekly_stats(weeks: int = stats.WEEKLY_WEEKS) -> dict:
+def weekly_stats(weeks: int = stats.WEEKLY_WEEKS) -> dict:
     """주차별로 몇 개를 올렸는지. 직접 올린 것도 함께 센다."""
     return _timed(lambda: stats.weekly(max(1, min(weeks, 52))))
 
 
 @app.get("/api/scheduled")
-async def get_scheduled() -> dict:
+def get_scheduled() -> dict:
     return {"jobs": db.list_scheduled_jobs()}
 
 
@@ -1520,7 +1520,7 @@ async def cancel_job(job_id: str) -> dict:
 
 
 @app.get("/api/jobs")
-async def get_jobs(limit: int = 30) -> dict:
+def get_jobs(limit: int = 30) -> dict:
     return {"jobs": db.list_jobs(limit)}
 
 
