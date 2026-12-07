@@ -118,6 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_targets_job ON job_targets(job_id);
 CREATE INDEX IF NOT EXISTS idx_stats_day ON stats(day);
 CREATE INDEX IF NOT EXISTS idx_uploads_at ON channel_uploads(published_at);
 CREATE INDEX IF NOT EXISTS idx_targets_updated ON job_targets(updated_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
 """
 
 
@@ -433,8 +434,27 @@ def get_targets(job_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def list_jobs(limit: int = 30) -> list[dict]:
-    rows = _rows("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))
+def _job_window(since: float | None, until: float | None) -> tuple[str, list]:
+    where, params = "", []
+    if since:
+        where += " AND created_at >= ?"; params.append(since)
+    if until:
+        where += " AND created_at < ?"; params.append(until)
+    return where, params
+
+
+def count_jobs(since: float | None = None, until: float | None = None) -> int:
+    where, params = _job_window(since, until)
+    return _rows(f"SELECT COUNT(*) AS c FROM jobs WHERE 1=1{where}", tuple(params))[0]["c"]
+
+
+def list_jobs(limit: int = 30, offset: int = 0,
+              since: float | None = None, until: float | None = None) -> list[dict]:
+    where, params = _job_window(since, until)
+    rows = _rows(
+        f"SELECT * FROM jobs WHERE 1=1{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        (*params, limit, offset),
+    )
     jobs = []
     for row in rows:
         job = _job_dict(row)

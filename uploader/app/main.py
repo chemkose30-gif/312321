@@ -467,7 +467,7 @@ async def meta_data_deletion() -> dict:
 
 # 지금 서버에서 돌고 있는 코드가 어느 버전인지.
 # APP_VERSION 은 배포가 반영됐는지 눈으로 확인하려고 손으로 올리는 값이다.
-APP_VERSION = "2026-11-23-집계재사용"
+APP_VERSION = "2026-12-07-기록기간선택"
 BUILD_COMMIT = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "")[:7]
 BUILD_STARTED = time.time()
 
@@ -1520,8 +1520,16 @@ async def cancel_job(job_id: str) -> dict:
 
 
 @app.get("/api/jobs")
-def get_jobs(limit: int = 30) -> dict:
-    return {"jobs": db.list_jobs(limit)}
+def get_jobs(limit: int = 30, offset: int = 0,
+             since: float = 0, until: float = 0) -> dict:
+    """업로드 기록. 예전에는 최근 30건만 보여서 지난주 것을 볼 수 없었다."""
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+    a, b = (since or None), (until or None)
+    jobs = db.list_jobs(limit, offset, since=a, until=b)
+    total = db.count_jobs(since=a, until=b)
+    return {"jobs": jobs, "total": total, "offset": offset,
+            "has_more": offset + len(jobs) < total}
 
 
 @app.get("/api/jobs/{job_id}")

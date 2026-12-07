@@ -667,9 +667,21 @@ select{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xmlns=
 
     <div class="page-head">
       <h1>업로드 기록</h1>
-      <p>최근 30건의 업로드와 채널별 결과입니다.</p>
+      <p>올린 영상과 채널별 결과입니다. <span class="small muted" id="histCount"></span></p>
     </div>
-    <div class="card"><div id="histList"><div class="empty">아직 업로드 기록이 없습니다.</div></div></div>
+    <div class="viewtabs" id="histRange" style="margin-bottom:14px">
+      <button class="viewtab active" data-range="7">최근 7일</button>
+      <button class="viewtab" data-range="thisweek">이번 주</button>
+      <button class="viewtab" data-range="lastweek">지난 주</button>
+      <button class="viewtab" data-range="30">최근 30일</button>
+      <button class="viewtab" data-range="all">전체</button>
+    </div>
+    <div class="card">
+      <div id="histList"><div class="empty">아직 업로드 기록이 없습니다.</div></div>
+      <div class="row" style="justify-content:center;margin-top:14px">
+        <button class="btn" id="btnMoreHist" style="display:none">더 보기</button>
+      </div>
+    </div>
   </div>
 </main>
 
@@ -836,6 +848,62 @@ async function loadJobs(){
   const {jobs} = await fetch('/api/jobs').then(r => r.json());
   state.jobs = jobs;
   return jobs;
+}
+
+/* 기록은 한 번에 30건씩 가져오고, '더 보기'로 과거로 거슬러 간다.
+   예전에는 최근 30건만 보여서 지난주에 올린 것을 볼 수 없었다. */
+const HIST_PAGE = 30;
+
+/* 그 시각이 속한 주의 월요일 0시(한국 시간). 주간 업로드 표와 같은 기준이다. */
+function weekStartOf(sec){
+  const d = new Date((sec + KST_OFFSET * 60) * 1000);
+  d.setUTCHours(0, 0, 0, 0);
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  return d.getTime() / 1000 - KST_OFFSET * 60;
+}
+
+function histWindow(){
+  const now = Date.now() / 1000;
+  const mon = weekStartOf(now);
+  switch(state.histRange){
+    case 'thisweek': return {since: mon, until: 0};
+    case 'lastweek': return {since: mon - 7*86400, until: mon};
+    case '30':       return {since: now - 30*86400, until: 0};
+    case 'all':      return {since: 0, until: 0};
+    default:         return {since: now - 7*86400, until: 0};
+  }
+}
+
+async function loadHistPage(reset){
+  if(reset){ state.hist = []; state.histOffset = 0; }
+  const w = histWindow();
+  const url = `/api/jobs?limit=${HIST_PAGE}&offset=${state.histOffset || 0}`
+            + `&since=${w.since}&until=${w.until}`;
+  const res = await fetch(url).then(r => r.json()).catch(() => null);
+  if(!res) return;
+  state.hist = (state.hist || []).concat(res.jobs);
+  state.histOffset = (state.histOffset || 0) + res.jobs.length;
+  state.histTotal = res.total;
+  state.histMore = res.has_more;
+  renderHist();
+}
+
+function renderHist(){
+  const list = state.hist || [];
+  $('#histList').innerHTML = list.length
+    ? list.map(j => jobHtml(j, false)).join('')
+    : '<div class="empty">이 기간에 올린 것이 없습니다. 위에서 기간을 바꿔보세요.</div>';
+  const cnt = $('#histCount');
+  if(cnt) cnt.textContent = state.histTotal
+    ? `이 기간 ${fmtNum(state.histTotal)}건 중 ${fmtNum(list.length)}건 보는 중`
+    : '이 기간에 올린 것이 없습니다';
+  $$('#histRange .viewtab').forEach(b =>
+    b.classList.toggle('active', b.dataset.range === (state.histRange || '7')));
+  const btn = $('#btnMoreHist');
+  if(btn){
+    btn.style.display = state.histMore ? '' : 'none';
+    btn.textContent = `더 보기 (${fmtNum(Math.max(0, (state.histTotal || 0) - list.length))}건 남음)`;
+  }
 }
 
 /* ── 홈 ── */
@@ -2590,11 +2658,22 @@ if($('#btnStatRefresh')) $('#btnStatRefresh').onclick = async () => {
 /* ── 기록 ── */
 async function loadHistory(){
   loadScheduled();
-  const jobs = await loadJobs();
-  $('#histList').innerHTML = jobs.length
-    ? jobs.map(j => jobHtml(j, false)).join('')
-    : '<div class="empty">아직 업로드 기록이 없습니다.</div>';
+  if(!state.histRange) state.histRange = '7';
+  $$('#histRange .viewtab').forEach(b => b.onclick = () => {
+    state.histRange = b.dataset.range;
+    loadHistPage(true);
+  });
+  await loadHistPage(true);
 }
+
+if($('#btnMoreHist')) $('#btnMoreHist').onclick = async () => {
+  const b = $('#btnMoreHist');
+  const before = b.textContent;
+  b.disabled = true; b.textContent = '불러오는 중...';
+  await loadHistPage(false);
+  b.disabled = false;
+  if(b.style.display !== 'none' && b.textContent === '불러오는 중...') b.textContent = before;
+};
 
 /* ── OAuth 리디렉션 결과 ── */
 (function handleRedirect(){
