@@ -252,7 +252,8 @@ KAKAO_MODEL = os.getenv("TEAMHUB_KAKAO_MODEL", "claude-sonnet-5-5")
 KAKAO_MODELS = {"claude-sonnet-5-5": "Sonnet (추천)", "claude-opus-5-5": "Opus (가장 정확·2배 값)", "claude-haiku-5-5": "Haiku (아주 쌈·덜 정확)"}
 KAKAO_SYSTEM = """당신은 향료·화학 원료 회사(이알씨)의 업무 비서입니다. PC 카카오톡 단체방 화면 캡처를 받습니다.
 화면에 보이는 메시지를 위에서 아래 순서로 모두 읽어 JSON 으로 답합니다.
-- messages: 화면에 보이는 말풍선 하나하나 (잘려서 일부만 보이는 맨 위·맨 아래 말풍선은 뺍니다)
+- messages: 화면에 보이는 말풍선 하나하나. 창 가장자리에 걸려 글자가 실제로 잘린 말풍선만 빼고, 글자가 끝까지 보이면
+  맨 아래 말풍선이라도 꼭 넣습니다 (새 발주는 대개 맨 아래에 있습니다). 위쪽 공지 띠(📢)는 메시지가 아닙니다.
   - sender: 보낸 사람 이름 (내가 보낸 오른쪽 노란 말풍선은 "나")
   - date: 화면의 날짜 구분선 기준 YYYY-MM-DD (보이지 않으면 오늘 날짜 today)
   - time: 말풍선 옆 시각을 24시간 "HH:MM" 으로 (오후 2:05 → "14:05"). 안 보이면 같은 사람의 다음 시각
@@ -260,6 +261,8 @@ KAKAO_SYSTEM = """당신은 향료·화학 원료 회사(이알씨)의 업무 �
   - is_order: 발주·주문·출고 요청이면 true — 거래처가 직접 주문한 말뿐 아니라, 누가(나 포함) 방에 거래처 발주를 전달·정리해
     올린 메시지도 true. 예: "삼미푸드웰 발주 (납기 12/15)\n1) AITC_5kg\n현재고_0kg\n수입중 차주 500kg 입항\n\n납기 늦어진다고 전달하였습니다" → true,
     customer "삼미푸드웰", items [{name "AITC", qty 5, unit "kg"}], due 12/15, note "현재고 0kg, 수입중 차주 500kg 입항, 납기 지연 전달함".
+    또 예: "고려F&F 발주 (발주 : 12월10일 / 납기 : 12월15일)\n1) Benzaldehyde (10kg *2) 20kg (Vidara) 250326 _식향\n(출고 후 재고_ 140kg)" → true,
+    customer "고려F&F", items [{name "Benzaldehyde (Vidara) 250326 식향", qty 20, unit "kg"}], due 납기일(발주일 아님), note "10kg x2, 출고 후 재고 140kg".
     진행 상황·재고·전달 내용이 함께 적혀 있어도 발주이고, 그 내용은 note 에 짧게 넣습니다. 품목이 여러 줄(1) 2) 3)…)이면 items 에 모두 넣습니다.
     "발주", "주문", "출고", "납품", "보내주세요", 품목+수량 목록이 있으면 발주로 봅니다. 단순 대화·문의·인사·확인 답장("네 확인했습니다")은 false
   - order: is_order 일 때만 — customer(발주처·납품처 — "OO 발주" 의 OO, 모르면 방 이름), items[{name(품목명 원문 — "AITC_5kg" 처럼 붙어 있으면 이름과 수량을 나눔), qty(숫자), unit(kg·g·L·ea·drum 등)}],

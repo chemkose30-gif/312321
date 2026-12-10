@@ -1481,7 +1481,7 @@ async function renderKakao() {
     <div style="margin:10px 0;padding:10px 12px;border-radius:10px;background:${pcOk && (!d.pc_status || d.pc_status === 'ok') ? '#f0fdf4' : '#fff7ed'};font-size:13px;line-height:1.6">
       ${pcOk && (!d.pc_status || d.pc_status === 'ok') ? '🟢' : '🟠'} ${esc(pcMsg)}
       ${!d.ai_ready ? '<br>⚠ AI 키가 없어 발주를 읽지 못합니다 (설정에서 Anthropic 키를 넣어 주세요).' : !d.enabled ? '<br>⏸ 꺼져 있습니다 (⚙ 설정).' : ''}
-      ${d.error ? `<br><span class="down">AI 읽기 실패: ${esc(d.error)}</span>` : d.read_at ? `<br><span class="muted">AI 가 마지막으로 읽은 때: ${ago(d.read_at)}</span>` : ''}
+      ${d.error ? `<br><span class="down">AI 읽기 실패: ${esc(d.error)}</span>` : d.read_at ? `<br><span class="muted">AI 가 마지막으로 읽은 때: ${ago(d.read_at)}${d.read_info ? ' — ' + esc(d.read_info) : ''}</span>` : '<br><span class="muted">AI 가 아직 한 번도 읽지 않았습니다.</span>'}
     </div>
     ${d.rows.length ? d.rows.map(r => `<div data-k="${r.id}" style="padding:10px 0;border-bottom:1px solid var(--line);${r.status === 'ignored' ? 'opacity:.5' : ''}">
         <div class="row" style="gap:8px;flex-wrap:wrap;font-size:12.5px"><span class="muted">${esc(r.sent_at.slice(5))}</span><b>${esc(r.sender)}</b>

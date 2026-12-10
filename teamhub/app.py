@@ -9312,6 +9312,8 @@ def _kakao_read(png: bytes, room: str):
                 if cur.rowcount and m.get("is_order"):
                     new_orders.append((m.get("sender") or "", text))
             set_setting(c, "kakao_read_at", now())
+            n_order = sum(1 for m in msgs if m.get("is_order"))
+            set_setting(c, "kakao_read_info", f"메시지 {len(msgs)}개 읽음 · 그중 발주 {n_order}개 · 새 발주 {len(new_orders)}개 ({model.replace('claude-', '')})")
             set_setting(c, "kakao_error", "")
             if new_orders:
                 for a in c.execute("SELECT id FROM users WHERE role = 'admin' AND active = 1").fetchall():
@@ -9410,6 +9412,7 @@ def kakao_list(show: str = "orders", user: dict = Depends(current_user)):
         return {**_kakao_cfg(c), "snap_at": get_setting(c, "kakao_snap_at", ""), "seen_at": get_setting(c, "kakao_seen_at", ""),
                 "pc_status": get_setting(c, "kakao_pc_status", ""), "read_at": get_setting(c, "kakao_read_at", ""),
                 "error": get_setting(c, "kakao_error", ""), "ai_ready": ai_mail.enabled(), "rows": rows,
+                "read_info": get_setting(c, "kakao_read_info", ""),
                 "models": ai_mail.KAKAO_MODELS,
                 "has_snap": KAKAO_PNG.exists()}
 
