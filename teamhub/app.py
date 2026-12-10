@@ -9322,8 +9322,11 @@ def _kakao_read(png: bytes, room: str):
 
 @app.get("/api/kakao/config")
 def kakao_config(_: dict = Depends(upload_user)):
+    import base64
     with db() as c:
-        return _kakao_cfg(c)
+        cfg = _kakao_cfg(c)
+    # 윈도우 PowerShell 5 는 charset 없는 응답의 한글을 깨뜨려 읽음 → 방 이름은 base64 로도
+    return {**cfg, "room_b64": base64.b64encode(cfg["room"].encode("utf-8")).decode()}
 
 
 @app.post("/api/kakao/snap")

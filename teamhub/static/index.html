@@ -2732,7 +2732,7 @@ function Kakao-Once($test) {
   # 한 번: 켐코스 방 창을 찾아 찍고 올림. 못 찾으면 이 PC 에 열린 카톡 창 제목들을 같이 알려 줌
   $cfg = Invoke-RestMethod -Uri "${host}/api/kakao/config" -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 30
   if (-not $cfg.enabled) { if ($test) { Write-Host "TeamHub 에서 꺼져 있습니다 (카톡 발주 → 설정)" }; return 300 }
-  $room = "$($cfg.room)".Trim()
+  $room = if ($cfg.room_b64) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($cfg.room_b64)).Trim() } else { "$($cfg.room)".Trim() }
   $wins = @([THWin]::List() | Where-Object { $p = [uint32]0; [THWin]::GetWindowThreadProcessId($_.Handle, [ref]$p) | Out-Null; (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName -like 'KakaoTalk*' })
   $hit = @($wins | Where-Object { $_.Title.Trim() -eq $room })
   if (-not $hit) { $hit = @($wins | Where-Object { $_.Title -like "*$room*" }) }
