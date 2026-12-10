@@ -9137,8 +9137,10 @@ def _parse_pages(spec: str, n: int) -> list:
     return list(dict.fromkeys(out))
 
 
-def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pages", pages: str = "") -> list:
-    """[(파일 이름 꼬리, 그림 바이트)] — mode 'one' 이면 모든 쪽을 세로로 이어 붙인 한 장."""
+def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pages", pages: str = "",
+                  mask: bool = False) -> list:
+    """[(파일 이름 꼬리, 그림 바이트)] — mode 'one' 이면 모든 쪽을 세로로 이어 붙인 한 장.
+    mask=True 면 수입신고필증·수입신고확인증의 값(금액·번호·중량 등)을 지운 그림을 만든다."""
     import io
     import pypdfium2 as pdfium
     from PIL import Image
@@ -9151,9 +9153,21 @@ def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pa
         if len(idx) > 300:
             raise HTTPException(400, "한 번에 300쪽까지 바꿀 수 있습니다.")
         dpi = max(72, min(int(dpi or 150), 400))
+        kind = ""
+        if mask:
+            import pdf_mask
+            txt = ""
+            for i in range(min(len(pdf), 3)):
+                tp = pdf[i].get_textpage()
+                txt += tp.get_text_range()
+                tp.close()
+            kind = pdf_mask.doc_kind(txt)
+            if not kind:
+                raise HTTPException(400, "값 가리기는 수입신고필증·수입신고확인증(UNI-PASS·식약처 PDF)만 됩니다. 체크를 끄고 다시 해 주세요.")
         imgs = []
         for i in idx:
-            im = pdf[i].render(scale=dpi / 72).to_pil()
+            im = (pdf_mask.render_masked(pdf[i], dpi / 72, kind) if kind
+                  else pdf[i].render(scale=dpi / 72).to_pil())
             imgs.append(im.convert("RGB") if fmt != "png" or im.mode not in ("RGB", "RGBA", "L") else im)
     finally:
         pdf.close()
@@ -9190,7 +9204,8 @@ def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pa
 
 @app.post("/api/tools/pdf-to-image")
 async def tool_pdf_to_image(file: UploadFile = File(...), fmt: str = Form("jpg"), dpi: int = Form(150),
-                            mode: str = Form("pages"), pages: str = Form(""), user: dict = Depends(current_user)):
+                            mode: str = Form("pages"), pages: str = Form(""), mask: str = Form(""),
+                            user: dict = Depends(current_user)):
     import io
     import zipfile
     data = await file.read()
@@ -9200,7 +9215,10 @@ async def tool_pdf_to_image(file: UploadFile = File(...), fmt: str = Form("jpg")
         raise HTTPException(400, "PDF 파일이 아닙니다.")
     fmt = fmt if fmt in ("png", "pdf") else "jpg"
     stem = re.sub(r"\.pdf$", "", file.filename or "그림", flags=re.I) or "그림"
-    out = await asyncio.to_thread(pdf_to_images, data, fmt, dpi, mode, pages)
+    masked = mask.lower() in ("1", "true", "on", "yes")
+    out = await asyncio.to_thread(pdf_to_images, data, fmt, dpi, mode, pages, masked)
+    if masked:
+        stem += "_가림"
     if fmt == "pdf":
         name, media, body = f"{stem}_그림.pdf", "application/pdf", out[0][1]
     elif len(out) == 1:
