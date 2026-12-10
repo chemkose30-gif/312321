@@ -30,6 +30,13 @@ nav button{background:none;border:0;padding:8px 10px;border-radius:8px;color:var
 nav button.active{background:var(--primary-weak);color:var(--primary)}
 @media (max-width:1400px){nav button{padding:8px 6px;font-size:13.5px}}
 .hdr-right{display:flex;align-items:center;gap:10px;position:relative}
+.menu-btn{display:none;background:none;border:1px solid var(--line);border-radius:8px;font-size:18px;line-height:1;padding:6px 9px;color:var(--text)}
+body.nav-over .menu-btn{display:block}
+.side-bg{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:40}
+.side-menu{position:fixed;top:0;bottom:0;left:0;width:240px;max-width:80vw;background:var(--panel);box-shadow:var(--shadow);z-index:41;overflow-y:auto;padding:12px 10px;display:flex;flex-direction:column;gap:2px}
+.side-menu .side-title{font-weight:800;color:var(--primary);font-size:17px;padding:6px 10px 12px}
+.side-menu button{background:none;border:0;text-align:left;padding:11px 12px;border-radius:8px;font-weight:600;color:var(--text);font-size:15px}
+.side-menu button.active{background:var(--primary-weak);color:var(--primary)}
 .bell{position:relative;background:none;border:0;font-size:20px;padding:6px}
 .badge{position:absolute;top:0;right:0;background:var(--danger);color:#fff;font-size:10px;border-radius:10px;padding:1px 5px;font-weight:700}
 .user-chip{background:none;border:1px solid var(--line);border-radius:20px;padding:5px 12px;font-weight:600}
@@ -255,6 +262,7 @@ td.money{text-align:right;font-variant-numeric:tabular-nums}
 <!-- ============ APP ============ -->
 <section id="app" class="hidden">
   <header>
+    <button class="menu-btn" id="menuBtn" title="전체 메뉴">☰</button>
     <div class="logo">TeamHub</div>
     <nav id="nav">
       <button data-view="dashboard">🏠 홈</button>
@@ -410,11 +418,35 @@ async function boot() {
 
 // ===================================================== nav / dropdowns
 $$('#nav button').forEach(b => b.onclick = () => go(b.dataset.view));
+// 화면이 좁아 위 메뉴가 잘리면 ☰ 버튼 → 옆에서 나오는 전체 메뉴
+function navCheck() {
+  const n = $('#nav');
+  const over = n.scrollWidth > n.clientWidth + 2 || matchMedia('(max-width:860px)').matches;
+  document.body.classList.toggle('nav-over', over);
+}
+addEventListener('resize', navCheck);
+function closeSideMenu() { $$('#sideBg, #sideMenu').forEach(el => el.parentNode.removeChild(el)); }
+function openSideMenu() {
+  closeSideMenu();
+  const bg = Object.assign(document.createElement('div'), {className: 'side-bg', id: 'sideBg', onclick: closeSideMenu});
+  const m = Object.assign(document.createElement('div'), {className: 'side-menu', id: 'sideMenu'});
+  m.innerHTML = '<div class="side-title">TeamHub</div>';
+  $$('#nav button').filter(b => !b.classList.contains('hidden')).forEach(b => {
+    const x = Object.assign(document.createElement('button'), {textContent: b.textContent, className: b.dataset.view === state.view ? 'active' : ''});
+    x.onclick = () => { closeSideMenu(); go(b.dataset.view); };
+    m.appendChild(x);
+  });
+  document.body.append(bg, m);
+}
+$('#menuBtn').onclick = openSideMenu;
+addEventListener('keydown', e => { if (e.key === 'Escape') closeSideMenu(); });
 function go(view) {
   if (view === 'users' && state.me.role !== 'admin') view = 'dashboard';
   if (view === 'profit' && !state.me.can_profit) view = 'dashboard';
   state.view = view;
   $$('#nav button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  $('#nav button.active')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  navCheck();
   const pages = {dashboard: renderDashboard, calendar: renderCalendar, tasks: renderTasks, quotes: renderQuotes, statements: renderQuotes, shipments: renderShipments, mailin: renderMailin, analytics: renderAnalytics, inventory: renderInventory, profit: renderProfit, master: renderMaster, users: renderUsers, pdfimg: renderPdfImg};
   (pages[view] || renderDashboard)();
 }
