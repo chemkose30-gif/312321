@@ -8,6 +8,7 @@
 좌표는 PDF 포인트(왼쪽 아래가 0), A4(595×842) 기준.
 """
 import ctypes
+import re
 
 A4 = (595.28, 841.89)
 
@@ -84,26 +85,80 @@ def doc_kind(text: str) -> str:
     return ""
 
 
-def mask_boxes(page, textpage, kind: str) -> list:
-    """이 쪽에서 지울 값 글자들."""
+def _norm(page, textpage):
+    """글자 객체 + A4 좌표로 맞춘 사본."""
     w, h = page.get_size()
     sx, sy = w / A4[0], h / A4[1]
     objs = _objs(page, textpage)
-    for o in objs:   # A4 가 아니면 A4 좌표로 맞춰서 비교
-        o["ax0"], o["ax1"], o["ay0"], o["ay1"] = o["x0"] / sx, o["x1"] / sx, o["y0"] / sy, o["y1"] / sy
-    norm = [{**o, "x0": o["ax0"], "x1": o["ax1"], "y0": o["ay0"], "y1": o["ay1"]} for o in objs]
+    norm = [{**o, "x0": o["x0"] / sx, "x1": o["x1"] / sx, "y0": o["y0"] / sy, "y1": o["y1"] / sy} for o in objs]
+    return objs, norm
+
+
+def _text_in(norm, box, mode0=True) -> str:
+    ns = sorted((n for n in norm if (not mode0 or n["mode"] != 2) and _inside(n, box)), key=lambda n: n["x0"])
+    return re.sub(r"\s+", " ", "".join(n["t"] for n in ns)).strip()
+
+
+def _anchors(norm) -> list:
+    """'란번호/총란수' 줄의 y (위에서 아래 순서)."""
+    lines = []                       # 글자가 한 자씩 따로 있어서 같은 줄끼리 이어 붙여 '란번호' 찾기
+    for n in sorted(norm, key=lambda x: x["y0"]):
+        if lines and abs(lines[-1][0]["y0"] - n["y0"]) < 2:
+            lines[-1].append(n)
+        else:
+            lines.append([n])
+    a = [min(x["y0"] for x in ns) for ns in lines
+         if "란번호" in "".join(x["t"] for x in sorted(ns, key=lambda x: x["x0"])).replace(" ", "")]
+    return sorted(a, reverse=True)
+
+
+def _block_bottom(norm) -> float:
+    """품목 칸이 끝나는 y — 갑지는 '결제금액' 줄 위, 나머지 쪽은 발행번호 위."""
+    ys = [n["y1"] for n in norm if n["mode"] == 2 and n["t"].strip() in ("결", "제") and 200 < n["y0"] < 400]
+    return (max(ys) + 4) if ys else 108
+
+
+_USE_FOOD = re.compile(r"EDIBLE|FOOD|FLAVOU?R", re.I)
+_USE_COS = re.compile(r"INDUSTR|COSMETIC|FRAGRANCE|PERFUM|SOAP|DETERGENT", re.I)
+_FOR_TAIL = re.compile(r"\s+(FOR|USE)\b.*$", re.I)
+
+
+def decl_items(page) -> list:
+    """필증 한 쪽의 품목들: [{no, name, use('식향'/'향장'/''), span=(위 y, 아래 y)}] (A4 좌표)."""
+    tp = page.get_textpage()
+    _, norm = _norm(page, tp)
+    tp.close()
+    anchors = _anchors(norm)
+    bottom = _block_bottom(norm)
+    out = []
+    for i, a in enumerate(anchors):
+        low = anchors[i + 1] + 12 if i + 1 < len(anchors) else bottom
+        no = re.search(r"(\d{3})\s*/\s*\d{3}", _text_in(norm, (150, a - 3, 260, a + 12), mode0=False))
+        trade = _text_in(norm, (110, a - 27, 560, a - 15))          # 거래품명
+        item = _text_in(norm, (110, a - 14, 330, a - 2))            # 품명
+        spec = _text_in(norm, (52, a - 80, 190, a - 40))            # 모델·규격
+        name = _FOR_TAIL.sub("", trade).strip() or _FOR_TAIL.sub("", item).strip()
+        blob = " ".join([trade, spec])
+        use = "식향" if _USE_FOOD.search(blob) else "향장" if _USE_COS.search(blob) else ""
+        out.append({"no": no.group(1) if no else str(i + 1), "name": name, "use": use, "span": (a + 12, low)})
+    return out
+
+
+def conf_name(page) -> str:
+    tp = page.get_textpage()
+    _, norm = _norm(page, tp)
+    tp.close()
+    return _text_in(norm, (178, 518, 352, 548))
+
+
+def mask_boxes(page, textpage, kind: str, mask: bool = True, hide_spans=()) -> list:
+    """이 쪽에서 지울 값 글자들. hide_spans: 이 세로 범위(A4 y 위, 아래)의 값은 남길 칸이라도 모두 지움(다른 품목 빼기)."""
+    objs, norm = _norm(page, textpage)
     hide = []
-    if kind == "conf":
+    if kind == "conf" and mask:
         hide = [o for o, n in zip(objs, norm) if n["mode"] != 2 and any(_inside(n, b) for b in CONF_MASK)]
     elif kind == "decl":
-        lines = []                       # 글자가 한 자씩 따로 있어서 같은 줄끼리 이어 붙여 '란번호' 찾기
-        for n in sorted(norm, key=lambda x: x["y0"]):
-            if lines and abs(lines[-1][0]["y0"] - n["y0"]) < 2:
-                lines[-1].append(n)
-            else:
-                lines.append([n])
-        anchors = [min(x["y0"] for x in ns) for ns in lines
-                   if "란번호" in "".join(x["t"] for x in sorted(ns, key=lambda x: x["x0"])).replace(" ", "")]
+        anchors = _anchors(norm)
         first = "갑" in "".join(n["t"] for n in norm if n["y0"] > 770)
         keep = PAGE_KEEP + (GAP_KEEP if first else [])
         for a in anchors:
@@ -113,18 +168,46 @@ def mask_boxes(page, textpage, kind: str) -> list:
             if n["mode"] == 2:          # 칸 이름(굵은 글씨)은 그대로
                 continue
             cy = (n["y0"] + n["y1"]) / 2
-            if cy > top or any(_inside(n, b) for b in keep):
-                continue
-            hide.append(o)
+            if any(lo < cy <= hi for hi, lo in hide_spans):
+                hide.append(o)
+            elif mask and not (cy > top or any(_inside(n, b) for b in keep)):
+                hide.append(o)
     return hide
 
 
-def render_masked(page, scale: float, kind: str):
-    """값 글자를 쪽에서 빼고(배경 무늬·선은 그대로) 그림으로 → PIL 그림."""
+def render_masked(page, scale: float, kind: str, mask: bool = True, hide_spans=()):
+    """값 글자를 쪽에서 빼고(배경 무늬·선은 그대로) 그림으로 → PIL 그림. (쪽 내용이 바뀌므로 다시 쓸 쪽이면 문서를 새로 열 것)"""
     if kind:
-        hide = mask_boxes(page, page.get_textpage(), kind)
+        tp = page.get_textpage()
+        hide = mask_boxes(page, tp, kind, mask, hide_spans)
+        tp.close()
         for o in hide:
             page.remove_obj(o["obj"])
         if hide:
             page.gen_content()
     return page.render(scale=scale).to_pil()
+
+
+def safe_name(s: str) -> str:
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "-", s).strip(" .")
+    return s[:120] or "제품"
+
+
+def split_plan(pdf, idx) -> list:
+    """필증을 품목별로 나눌 계획: [(파일 이름, 쪽 번호, 지울 범위들)].
+    품목이 여러 개면 맨 앞에 품목을 모두 비운 갑지 한 장."""
+    per_page = [(i, decl_items(pdf[i])) for i in idx]
+    items = [(i, it) for i, its in per_page for it in its]
+    plan, used = [], {}
+
+    def uniq(n):
+        used[n] = used.get(n, 0) + 1
+        return n if used[n] == 1 else f"{n} {used[n]}"
+
+    if len(items) > 1 and 0 in idx:
+        plan.append((uniq("수입신고필증_갑지"), 0, [it["span"] for it in dict(per_page).get(0, [])]))
+    for i, it in items:
+        others = [o["span"] for o in dict(per_page)[i] if o is not it]
+        nm = "수입신고필증_" + safe_name(it["name"] or f"품목{it['no']}") + (f" ({it['use']})" if it["use"] else "")
+        plan.append((uniq(nm), i, others))
+    return plan

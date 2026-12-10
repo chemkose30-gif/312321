@@ -9138,37 +9138,51 @@ def _parse_pages(spec: str, n: int) -> list:
 
 
 def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pages", pages: str = "",
-                  mask: bool = False) -> list:
-    """[(파일 이름 꼬리, 그림 바이트)] — mode 'one' 이면 모든 쪽을 세로로 이어 붙인 한 장.
-    mask=True 면 수입신고필증·수입신고확인증의 값(금액·번호·중량 등)을 지운 그림을 만든다."""
+                  mask: bool = False, split: bool = False) -> list:
+    """[(파일 이름 꼬리, 바이트, 정해진 이름 또는 None)] — mode 'one' 이면 모든 쪽을 세로로 이어 붙인 한 장.
+    mask=True 면 수입신고필증·수입신고확인증의 값(금액·번호·중량 등)을 지운 그림을 만든다.
+    split=True 면 필증은 품목별로 나누고(품목이 여럿이면 빈 갑지 한 장 더), 이름을 '수입신고필증_제품명 (식향)'·
+    '수입신고확인증_제품명' 으로 붙인다."""
     import io
     import pypdfium2 as pdfium
     from PIL import Image
+    import pdf_mask
     try:
         pdf = pdfium.PdfDocument(data)
     except Exception:
         raise HTTPException(400, "PDF를 열지 못했습니다 (암호가 걸렸거나 깨진 파일일 수 있음).")
+    dpi = max(72, min(int(dpi or 150), 400))
     try:
         idx = _parse_pages(pages, len(pdf))
         if len(idx) > 300:
             raise HTTPException(400, "한 번에 300쪽까지 바꿀 수 있습니다.")
-        dpi = max(72, min(int(dpi or 150), 400))
         kind = ""
-        if mask:
-            import pdf_mask
+        if mask or split:
             txt = ""
             for i in range(min(len(pdf), 3)):
                 tp = pdf[i].get_textpage()
                 txt += tp.get_text_range()
                 tp.close()
             kind = pdf_mask.doc_kind(txt)
-            if not kind:
+            if mask and not kind:
                 raise HTTPException(400, "값 가리기는 수입신고필증·수입신고확인증(UNI-PASS·식약처 PDF)만 됩니다. 체크를 끄고 다시 해 주세요.")
-        imgs = []
-        for i in idx:
-            im = (pdf_mask.render_masked(pdf[i], dpi / 72, kind) if kind
-                  else pdf[i].render(scale=dpi / 72).to_pil())
-            imgs.append(im.convert("RGB") if fmt != "png" or im.mode not in ("RGB", "RGBA", "L") else im)
+        plan = None                       # [(이름, 쪽, 지울 범위)]
+        if split and kind == "decl":
+            plan = pdf_mask.split_plan(pdf, idx)
+        elif split and kind == "conf":
+            nm = "수입신고확인증_" + pdf_mask.safe_name(pdf_mask.conf_name(pdf[idx[0]]) or "제품")
+            plan = [(nm if len(idx) == 1 else f"{nm}_{i + 1}", i, []) for i in idx]
+        if plan is None:
+            imgs = [(pdf_mask.render_masked(pdf[i], dpi / 72, kind) if kind and mask
+                     else pdf[i].render(scale=dpi / 72).to_pil()) for i in idx]
+        else:
+            imgs = []
+            for nm, i, spans in plan:     # 쪽을 고쳐 그리므로 매번 새로 열기
+                d = pdfium.PdfDocument(data)
+                try:
+                    imgs.append(pdf_mask.render_masked(d[i], dpi / 72, kind, mask, spans))
+                finally:
+                    d.close()
     finally:
         pdf.close()
 
@@ -9176,15 +9190,19 @@ def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pa
         b = io.BytesIO()
         if fmt == "png":
             im.save(b, "PNG", optimize=True)
+        elif fmt == "pdf":
+            im.convert("RGB").save(b, "PDF", resolution=dpi)
         else:
             im.convert("RGB").save(b, "JPEG", quality=90, optimize=True)
         return b.getvalue()
 
+    if plan is not None:                  # 이름 붙인 파일들 (그림 PDF 도 품목마다 한 파일)
+        return [("", enc(im), nm) for (nm, _, _), im in zip(plan, imgs)]
     if fmt == "pdf":                       # 그림으로 만든 PDF (쪽마다 그림 한 장 — 어떤 뷰어에서도 똑같이 보이고 글자를 못 고침)
         b = io.BytesIO()
         rgb = [im.convert("RGB") for im in imgs]
         rgb[0].save(b, "PDF", save_all=True, append_images=rgb[1:], resolution=dpi)
-        return [("", b.getvalue())]
+        return [("", b.getvalue(), None)]
     if mode == "one" and len(imgs) > 1:
         w = max(im.width for im in imgs)
         total = sum(im.height for im in imgs) + 20 * (len(imgs) - 1)
@@ -9198,14 +9216,14 @@ def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pa
         for im in imgs:
             sheet.paste(im.convert("RGB"), ((w - im.width) // 2, y))
             y += im.height + gap
-        return [("", enc(sheet))]
-    return [(f"_{i + 1}" if len(imgs) > 1 else "", enc(im)) for i, im in zip(idx, imgs)]
+        return [("", enc(sheet), None)]
+    return [(f"_{i + 1}" if len(imgs) > 1 else "", enc(im), None) for i, im in zip(idx, imgs)]
 
 
 @app.post("/api/tools/pdf-to-image")
 async def tool_pdf_to_image(file: UploadFile = File(...), fmt: str = Form("jpg"), dpi: int = Form(150),
                             mode: str = Form("pages"), pages: str = Form(""), mask: str = Form(""),
-                            user: dict = Depends(current_user)):
+                            split: str = Form(""), user: dict = Depends(current_user)):
     import io
     import zipfile
     data = await file.read()
@@ -9214,21 +9232,21 @@ async def tool_pdf_to_image(file: UploadFile = File(...), fmt: str = Form("jpg")
     if data[:5] != b"%PDF-" and b"%PDF-" not in data[:1024]:
         raise HTTPException(400, "PDF 파일이 아닙니다.")
     fmt = fmt if fmt in ("png", "pdf") else "jpg"
+    on = lambda v: v.lower() in ("1", "true", "on", "yes")
+    masked = on(mask)
     stem = re.sub(r"\.pdf$", "", file.filename or "그림", flags=re.I) or "그림"
-    masked = mask.lower() in ("1", "true", "on", "yes")
-    out = await asyncio.to_thread(pdf_to_images, data, fmt, dpi, mode, pages, masked)
-    if masked:
+    out = await asyncio.to_thread(pdf_to_images, data, fmt, dpi, mode, pages, masked, on(split))
+    if masked and not out[0][2]:
         stem += "_가림"
-    if fmt == "pdf":
-        name, media, body = f"{stem}_그림.pdf", "application/pdf", out[0][1]
-    elif len(out) == 1:
-        name, media = f"{stem}{out[0][0]}.{fmt}", "image/png" if fmt == "png" else "image/jpeg"
-        body = out[0][1]
+    named = bool(out[0][2])
+    media = {"png": "image/png", "pdf": "application/pdf"}.get(fmt, "image/jpeg")
+    if len(out) == 1:
+        name, body = f"{out[0][2] or stem + out[0][0]}{'' if named or fmt != 'pdf' else '_그림'}.{fmt}", out[0][1]
     else:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:   # 그림은 이미 압축돼 있음
-            for tail, b in out:
-                z.writestr(f"{stem}{tail}.{fmt}", b)
+            for tail, b, nm in out:
+                z.writestr(f"{nm or stem + tail}.{fmt}", b)
         name, media, body = f"{stem}_그림.zip", "application/zip", buf.getvalue()
     return Response(content=body, media_type=media, headers={
         "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name), "X-Pages": str(len(out))})
