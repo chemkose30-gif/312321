@@ -276,6 +276,7 @@ td.money{text-align:right;font-variant-numeric:tabular-nums}
       <button data-view="analytics">📊 매출분석</button>
       <button data-view="profit" class="profit-only">💰 이익분석</button>
       <button data-view="master">🗂 거래처·품목</button>
+      <button data-view="kakao">💬 카톡 발주</button>
       <button data-view="pdfimg">🖼 PDF→그림</button>
       <button data-view="users" class="admin-only">👥 직원관리</button>
     </nav>
@@ -410,6 +411,7 @@ async function boot() {
   $('#userBtn').textContent = `${state.me.name} ▾`;
   $$('.admin-only').forEach(el => el.classList.toggle('hidden', state.me.role !== 'admin'));
   $$('.profit-only').forEach(el => el.classList.toggle('hidden', !state.me.can_profit));
+  if (location.hash === '#kakao') { state.view = 'kakao'; history.replaceState(null, '', location.pathname); }
   go(state.view);
   refreshNotifs();
   openFromHash();
@@ -447,7 +449,7 @@ function go(view) {
   $$('#nav button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   $('#nav button.active')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
   navCheck();
-  const pages = {dashboard: renderDashboard, calendar: renderCalendar, tasks: renderTasks, quotes: renderQuotes, statements: renderQuotes, shipments: renderShipments, mailin: renderMailin, analytics: renderAnalytics, inventory: renderInventory, profit: renderProfit, master: renderMaster, users: renderUsers, pdfimg: renderPdfImg};
+  const pages = {dashboard: renderDashboard, calendar: renderCalendar, tasks: renderTasks, quotes: renderQuotes, statements: renderQuotes, shipments: renderShipments, mailin: renderMailin, analytics: renderAnalytics, inventory: renderInventory, profit: renderProfit, master: renderMaster, users: renderUsers, pdfimg: renderPdfImg, kakao: renderKakao};
   (pages[view] || renderDashboard)();
 }
 
@@ -508,6 +510,7 @@ let installPrompt = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installPrompt = e; });
 
 function openFromHash() {   // 알림을 눌러 들어오면 #task=번호 → 그 업무 열기
+  if (location.hash === '#kakao' && state.me) { history.replaceState(null, '', location.pathname); go('kakao'); return; }
   const m = location.hash.match(/task=(\d+)/);
   if (m && state.me) { history.replaceState(null, '', location.pathname); openTask(+m[1]); }
 }
@@ -1452,6 +1455,74 @@ function renderPdfImg() {
   drop.ondragover = e => { e.preventDefault(); drop.style.background = 'var(--bg,#f5f5f5)'; };
   drop.ondragleave = () => { drop.style.background = ''; };
   drop.ondrop = e => { e.preventDefault(); drop.style.background = ''; run(e.dataTransfer.files); };
+}
+
+// ===================================================== 카톡 발주 (사무실 PC 가 단체방 창을 1분마다 찍어 올림 → AI 가 발주를 찾음)
+async function renderKakao() {
+  const k = state.kakao ||= {show: 'orders'};
+  clearInterval(state.kakaoTimer);
+  const ago = t => { if (!t) return '없음'; const m = Math.round((Date.now() - new Date(t.replace(' ', 'T'))) / 60000); return m < 1 ? '방금' : m < 60 ? `${m}분 전` : m < 1440 ? `${Math.round(m / 60)}시간 전` : t.slice(0, 16); };
+  const d = await api('/api/kakao?show=' + k.show);
+  const admin = state.me.role === 'admin';
+  const pcOk = d.seen_at && (Date.now() - new Date(d.seen_at.replace(' ', 'T'))) < 5 * 60000;
+  const pcMsg = !d.seen_at ? '아직 사무실 PC 에서 연락이 없습니다 — 아래 "PC 설정" 을 보고 설치해 주세요.'
+    : !pcOk ? `PC 연락이 끊겼습니다 (마지막 ${ago(d.seen_at)}). PC 가 꺼졌거나 잠겼을 수 있어요.`
+    : d.pc_status && d.pc_status !== 'ok' ? d.pc_status : `잘 보고 있습니다 (화면 ${ago(d.snap_at)})`;
+  const STAT = {new: ['새 발주', 'var(--primary)'], done: ['처리함', '#15803d'], ignored: ['무시', 'var(--muted)']};
+  const items = o => (o.items || []).map(i => `${esc(i.name)} <b>${i.qty || ''}${esc(i.unit || '')}</b>`).join(' · ');
+  $('#main').innerHTML = `<div class="card">
+    <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
+      <h3 style="margin:0">💬 카톡 발주 <small class="muted">· ${esc(d.room)} 방</small></h3>
+      <span class="spacer"></span>
+      <div class="tabs" style="margin:0"><button data-show="orders" class="${k.show === 'orders' ? 'active' : ''}">발주만</button><button data-show="all" class="${k.show === 'all' ? 'active' : ''}">모든 메시지</button></div>
+      <button class="btn sm" id="kkRef">↻ 새로고침</button>
+      ${admin ? '<button class="btn sm" id="kkSet">⚙ 설정</button>' : ''}
+    </div>
+    <div style="margin:10px 0;padding:10px 12px;border-radius:10px;background:${pcOk && (!d.pc_status || d.pc_status === 'ok') ? '#f0fdf4' : '#fff7ed'};font-size:13px;line-height:1.6">
+      ${pcOk && (!d.pc_status || d.pc_status === 'ok') ? '🟢' : '🟠'} ${esc(pcMsg)}
+      ${!d.ai_ready ? '<br>⚠ AI 키가 없어 발주를 읽지 못합니다 (설정에서 Anthropic 키를 넣어 주세요).' : !d.enabled ? '<br>⏸ 꺼져 있습니다 (⚙ 설정).' : ''}
+      ${d.error ? `<br><span class="down">AI 읽기 실패: ${esc(d.error)}</span>` : d.read_at ? `<br><span class="muted">AI 가 마지막으로 읽은 때: ${ago(d.read_at)}</span>` : ''}
+    </div>
+    ${d.rows.length ? d.rows.map(r => `<div data-k="${r.id}" style="padding:10px 0;border-bottom:1px solid var(--line);${r.status === 'ignored' ? 'opacity:.5' : ''}">
+        <div class="row" style="gap:8px;flex-wrap:wrap;font-size:12.5px"><span class="muted">${esc(r.sent_at.slice(5))}</span><b>${esc(r.sender)}</b>
+          ${r.is_order ? `<span style="color:${STAT[r.status][1]};font-weight:700">· ${STAT[r.status][0]}</span>` : ''}</div>
+        <div style="white-space:pre-wrap;margin:4px 0">${esc(r.text)}</div>
+        ${r.is_order ? `<div style="background:var(--bg);border-radius:8px;padding:8px 10px;font-size:13px;line-height:1.6">📦 ${r.order.customer ? `<b>${esc(r.order.customer)}</b> · ` : ''}${items(r.order) || '<span class="muted">품목을 못 읽음</span>'}${r.order.due ? ` · 납기 <b>${esc(r.order.due)}</b>` : ''}${r.order.address ? `<br><small class="muted">📍 ${esc(r.order.address)}</small>` : ''}${r.order.note ? `<br><small class="muted">${esc(r.order.note)}</small>` : ''}</div>
+        <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap">
+          ${r.status !== 'done' ? `<button class="btn sm" data-st="done">✔ 처리함</button>` : ''}
+          ${r.status !== 'ignored' ? `<button class="btn sm" data-st="ignored">무시</button>` : ''}
+          ${r.status !== 'new' ? `<button class="btn sm" data-st="new">되돌리기</button>` : ''}
+          <button class="btn sm" data-no="1">발주 아님</button></div>` : ''}
+      </div>`).join('')
+      : `<div class="muted" style="padding:20px 0;text-align:center">${k.show === 'orders' ? '아직 찾은 발주가 없습니다.' : '아직 읽은 메시지가 없습니다.'}</div>`}
+    <details style="margin-top:14px" ${d.rows.length ? '' : 'open'}><summary style="cursor:pointer;font-weight:600">🖥 PC 가 마지막으로 찍은 화면 ${d.snap_at ? `<small class="muted">(${ago(d.snap_at)})</small>` : ''}</summary>
+      <div id="kkSnap" style="margin-top:8px">${d.has_snap ? '불러오는 중…' : '<span class="muted">아직 찍힌 화면이 없습니다.</span>'}</div>
+      ${admin && d.has_snap ? '<button class="btn sm" id="kkReread" style="margin-top:6px">이 화면 다시 읽기</button>' : ''}
+    </details>
+    <details style="margin-top:10px"><summary style="cursor:pointer;font-weight:600">⚙ PC 설정 (처음 한 번)</summary>
+      <div class="muted" style="font-size:13px;line-height:1.7;margin-top:6px">
+        1. 사무실 PC 에서 <b>재고 → ⚙ 자동 업로드</b> 화면을 열고 설치 파일(.cmd)을 다시 받아 실행합니다. (이미 설치했어도 다시 한 번)<br>
+        2. 그 PC 에서 카카오톡 <b>${esc(d.room)}</b> 방을 <b>따로 창으로</b> 열어 둡니다. 다른 창 뒤에 가려져도 되지만 <b>최소화(작업표시줄로 내리기)</b>하면 못 찍습니다.<br>
+        3. PC 를 켜 두고 화면 잠금은 꺼 둡니다. 1분마다 그 방 창만 찍어서, 바뀐 게 있을 때만 TeamHub 가 읽습니다.<br>
+        4. 위 초록 불이 켜지고 "마지막으로 찍은 화면" 에 방이 잘 보이면 끝입니다.
+      </div></details>
+  </div>`;
+  $$('[data-show]').forEach(b => b.onclick = () => { k.show = b.dataset.show; renderKakao(); });
+  $('#kkRef').onclick = renderKakao;
+  if (d.has_snap) fetch('/api/kakao/snap.png?t=' + Date.now(), {headers: {Authorization: 'Bearer ' + state.token}})
+    .then(r => r.ok ? r.blob() : null).then(b => { const el = $('#kkSnap'); if (b && el) el.innerHTML = `<img src="${URL.createObjectURL(b)}" style="max-width:100%;max-height:520px;border:1px solid var(--line,#ddd);border-radius:6px">`; });
+  if ($('#kkReread')) $('#kkReread').onclick = async () => { try { await api('/api/kakao-reread', {method: 'POST'}); toast('읽는 중… 30초쯤 뒤 새로고침'); } catch (e) { toast(e.message); } };
+  $$('[data-k] [data-st]').forEach(b => b.onclick = async () => { await api('/api/kakao/' + b.closest('[data-k]').dataset.k, {method: 'POST', body: {status: b.dataset.st}}); renderKakao(); });
+  $$('[data-k] [data-no]').forEach(b => b.onclick = async () => { await api('/api/kakao/' + b.closest('[data-k]').dataset.k, {method: 'POST', body: {is_order: false}}); renderKakao(); });
+  if ($('#kkSet')) $('#kkSet').onclick = () => {
+    openModal(`<h2>💬 카톡 발주 설정</h2>
+      <label>지켜볼 단체방 이름 (카톡 창 제목과 똑같이)</label><input id="kkRoom" value="${esc(d.room)}">
+      <label style="display:flex;gap:6px;align-items:center;margin-top:10px"><input type="checkbox" id="kkOn" style="width:auto" ${d.enabled ? 'checked' : ''}> 켜기</label>
+      <div class="actions"><button class="btn" data-close>취소</button><button class="btn primary" id="kkSave">저장</button></div>`, (bg, close) => {
+      $('#kkSave', bg).onclick = async () => { await api('/api/kakao/settings', {method: 'POST', body: {room: $('#kkRoom', bg).value, enabled: $('#kkOn', bg).checked}}); close(); renderKakao(); };
+    });
+  };
+  state.kakaoTimer = setInterval(() => { if (state.view === 'kakao' && !$('.modal-bg')) renderKakao(); else clearInterval(state.kakaoTimer); }, 60000);
 }
 
 async function renderUsers() {
@@ -2588,7 +2659,7 @@ async function openInvSettings() {
   const s = await api('/api/inventory/settings');
   const host = location.origin;
   // 사무실 PC에서 도는 PowerShell 스크립트. -Install 로 실행하면 작업 스케줄러에 매일 등록까지 한다.
-  const script = (key, time, invDir, ledDir, inbDir, costDir, settleDir, impTplDir, impDocDir, salesPath) => `param([switch]$Install, [switch]$Pull)
+  const script = (key, time, invDir, ledDir, inbDir, costDir, settleDir, impTplDir, impDocDir, salesPath) => `param([switch]$Install, [switch]$Pull, [switch]$Kakao)
 # TeamHub 자동 업로드: 폴더마다 파일 이름의 날짜가 가장 최근인 엑셀을 올립니다
 # (예: 재고 2026.10.01.xlsx → 다음 날 재고 2026.10.02.xlsx 가 생기면 그 파일. 날짜가 없으면 수정한 시각 기준)
 $jobs = @(
@@ -2611,6 +2682,11 @@ if ($Install) {
   # TeamHub 에서 만든 원가계산서를 원가계산 폴더에 저장 — 1시간마다
   schtasks.exe /Create /F /TN "TeamHub Pull" /SC HOURLY /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\TeamHub\\teamhub_inventory.ps1 -Pull" | Out-Null
   if ($LASTEXITCODE -eq 0) { Say "작업 스케줄러 등록 완료: 1시간마다 원가계산서 받기" }
+  # 카톡 발주방 보기: 윈도우에 로그인할 때마다 숨겨서 시작 (1분마다 그 방 창만 찍음)
+  $vbs = Join-Path ([Environment]::GetFolderPath('Startup')) 'TeamHub Kakao.vbs'
+  Set-Content -LiteralPath $vbs -Value 'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\TeamHub\\teamhub_inventory.ps1 -Kakao", 0, False' -Encoding ASCII
+  Start-Process wscript.exe -ArgumentList ('"' + $vbs + '"')
+  Say "카톡 발주방 보기 시작 (윈도우 로그인할 때마다 자동)"
 }
 $costDir = ("${(costDir || '').replace(/"/g, '')}" -split ';')[0].Trim()   # 만든 원가계산서는 첫 폴더에 저장
 $impTplDir = "${(impTplDir || '').replace(/"/g, '')}"
@@ -2648,6 +2724,66 @@ function Pull-Costs {
   }
 }
 if ($Pull) { Pull-Costs; exit }
+function Kakao-Watch {
+  $mtx = New-Object System.Threading.Mutex($false, 'TeamHubKakao')
+  if (-not $mtx.WaitOne(0)) { return }   # 이미 돌고 있음
+  Add-Type -AssemblyName System.Drawing
+  Add-Type @"
+using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
+public class THWin {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public struct RECT { public int L, T, R, B; }
+  public static List<IntPtr> Find(string title) {
+    var list = new List<IntPtr>();
+    EnumWindows((h, l) => { if (IsWindowVisible(h)) { var sb = new StringBuilder(256); GetWindowText(h, sb, 256); if (sb.ToString().Trim() == title) list.Add(h); } return true; }, IntPtr.Zero);
+    return list;
+  }
+}
+"@
+  [THWin]::SetProcessDPIAware() | Out-Null
+  $last = ''
+  while ($true) {
+    $wait = 60
+    try {
+      $cfg = Invoke-RestMethod -Uri "${host}/api/kakao/config" -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 30
+      if (-not $cfg.enabled) { $wait = 300 } else {
+        $hs = @([THWin]::Find($cfg.room) | Where-Object { $p = [uint32]0; [THWin]::GetWindowThreadProcessId($_, [ref]$p) | Out-Null; (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName -eq 'KakaoTalk' })
+        $st = ''
+        if (-not $hs) { $st = 'nowin' }                       # 방 창이 없음
+        elseif ([THWin]::IsIconic($hs[0])) { $st = 'min' }    # 최소화됨
+        if ($st) {
+          Invoke-RestMethod -Method Post -Uri "${host}/api/kakao/snap" -Headers @{ 'X-Upload-Key' = $key } -Body @{ status = $st } -TimeoutSec 30 | Out-Null
+        } else {
+          $r = New-Object THWin+RECT
+          [THWin]::GetWindowRect($hs[0], [ref]$r) | Out-Null
+          $bmp = New-Object System.Drawing.Bitmap ([Math]::Max(1, $r.R - $r.L)), ([Math]::Max(1, $r.B - $r.T))
+          $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
+          [THWin]::PrintWindow($hs[0], $dc, 2) | Out-Null   # 2 = 다른 창에 가려져 있어도 창 내용 그대로
+          $g.ReleaseHdc($dc); $g.Dispose()
+          $tmp = Join-Path $env:TEMP 'teamhub_kakao.png'
+          $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+          $md5 = (Get-FileHash -LiteralPath $tmp -Algorithm MD5).Hash
+          if ($md5 -ne $last) {   # 바뀌었을 때만 올림
+            $out = curl.exe -s -X POST -w "|%{http_code}" -H "X-Upload-Key: $key" -F "file=@$tmp;type=image/png" "${host}/api/kakao/snap"
+            if (("$out" -split '\\|')[-1] -eq '200') { $last = $md5 } else { Say "[카톡] 올리기 실패: $out" }
+          } else {
+            Invoke-RestMethod -Method Post -Uri "${host}/api/kakao/snap" -Headers @{ 'X-Upload-Key' = $key } -Body @{ status = 'ok' } -TimeoutSec 30 | Out-Null
+          }
+        }
+      }
+    } catch { Say "[카톡] $($_.Exception.Message)" }
+    Start-Sleep -Seconds $wait
+  }
+}
+if ($Kakao) { Kakao-Watch; exit }
 function Get-FileDate($name) {
   if ($name -match '(20\\d{2})[.\\-_ ]?(\\d{1,2})[.\\-_ ]?(\\d{1,2})(?!\\d)') { return '{0}{1:D2}{2:D2}' -f [int]$Matches[1], [int]$Matches[2], [int]$Matches[3] }
   if ($name -match '(?<!\\d)(\\d{2})(\\d{2})(\\d{2})(?!\\d)') { return '20{0}{1}{2}' -f $Matches[1], $Matches[2], $Matches[3] }

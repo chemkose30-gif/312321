@@ -244,3 +244,61 @@ def extract_import_doc(blocks: list) -> dict:
     if response.stop_reason == "refusal":
         raise RuntimeError("AI 가 이 서류 처리를 거절했습니다.")
     return json.loads(next((b.text for b in response.content if b.type == "text"), "{}"))
+
+
+# ---------------------------------------------------------------- 카톡 발주방 화면 읽기
+KAKAO_SYSTEM = """당신은 향료·화학 원료 회사(이알씨)의 업무 비서입니다. PC 카카오톡 단체방 화면 캡처를 받습니다.
+화면에 보이는 메시지를 위에서 아래 순서로 모두 읽어 JSON 으로 답합니다.
+- messages: 화면에 보이는 말풍선 하나하나 (잘려서 일부만 보이는 맨 위·맨 아래 말풍선은 뺍니다)
+  - sender: 보낸 사람 이름 (내가 보낸 오른쪽 노란 말풍선은 "나")
+  - date: 화면의 날짜 구분선 기준 YYYY-MM-DD (보이지 않으면 오늘 날짜 today)
+  - time: 말풍선 옆 시각을 24시간 "HH:MM" 으로 (오후 2:05 → "14:05"). 안 보이면 같은 사람의 다음 시각
+  - text: 말풍선 글자 그대로 (사진이면 "[사진] " 뒤에 사진 속 글자 요약)
+  - is_order: 우리에게 물건을 주문·발주·출고 요청하는 메시지면 true (단순 대화·문의·인사·확인 답장은 false)
+  - order: is_order 일 때만 — customer(발주처·납품처, 모르면 방 이름), items[{name(품목명 원문), qty(숫자), unit(kg·g·L·ea·drum 등)}],
+    due(납기·출고 희망일 YYYY-MM-DD, 없으면 ""), address(납품 주소, 없으면 ""), note(그 밖의 요청 짧게)
+    is_order 가 false 면 customer "" , items [], due "", address "", note ""
+품목명·회사명·숫자는 바꾸지 말고 화면 그대로 적습니다."""
+
+KAKAO_SCHEMA = {
+    "type": "object",
+    "properties": {"messages": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "sender": {"type": "string"}, "date": {"type": "string"}, "time": {"type": "string"},
+            "text": {"type": "string"}, "is_order": {"type": "boolean"},
+            "order": {"type": "object", "properties": {
+                "customer": {"type": "string"}, "due": {"type": "string"}, "address": {"type": "string"},
+                "note": {"type": "string"},
+                "items": {"type": "array", "items": {"type": "object", "properties": {
+                    "name": {"type": "string"}, "qty": {"type": "number"}, "unit": {"type": "string"}},
+                    "required": ["name", "qty", "unit"], "additionalProperties": False}}},
+                "required": ["customer", "items", "due", "address", "note"], "additionalProperties": False},
+        },
+        "required": ["sender", "date", "time", "text", "is_order", "order"], "additionalProperties": False}}},
+    "required": ["messages"],
+    "additionalProperties": False,
+}
+
+
+def extract_kakao(png: bytes, room: str, today: str) -> list:
+    """카톡방 화면 캡처(PNG) → 메시지 목록."""
+    global _client
+    import base64
+    import anthropic
+    if _client is None:
+        _client = anthropic.Anthropic(api_key=API_KEY, timeout=300.0)
+    response = _client.beta.messages.create(
+        model=MODEL,
+        max_tokens=6000,
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        system=KAKAO_SYSTEM,
+        output_config={"effort": "low", "format": {"type": "json_schema", "schema": KAKAO_SCHEMA}},
+        messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode()}},
+            {"type": "text", "text": f"방 이름: {room}\ntoday: {today}\n이 화면의 메시지를 읽어 주세요."}]}],
+    )
+    if response.stop_reason == "refusal":
+        raise RuntimeError("AI 가 이 화면 처리를 거절했습니다.")
+    return json.loads(next((b.text for b in response.content if b.type == "text"), "{}")).get("messages", [])

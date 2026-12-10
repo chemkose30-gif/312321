@@ -9266,6 +9266,149 @@ async def tool_pdf_to_image(file: UploadFile = File(...), fmt: str = Form("jpg")
         "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name), "X-Pages": str(len(out)), "X-Masked": "1" if masked else "0"})
 
 
+# ---------------------------------------------------------------- 카톡 발주방 (사무실 PC 가 단체방 창을 찍어 올림)
+KAKAO_PNG = Path(DB_PATH).with_name("kakao_last.png")
+KAKAO_LOCK = threading.Lock()
+
+
+def _kakao_table(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS kakao_msgs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL DEFAULT '', mkey TEXT UNIQUE NOT NULL,
+        sender TEXT NOT NULL DEFAULT '', sent_at TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+        is_order INTEGER NOT NULL DEFAULT 0, order_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'new', created_at TEXT NOT NULL)""")
+
+
+def _kakao_cfg(c) -> dict:
+    return {"room": get_setting(c, "kakao_room", "켐코스"), "enabled": get_setting(c, "kakao_on", "1") == "1",
+            "ai": get_setting(c, "kakao_ai", "1") == "1"}
+
+
+def _kakao_read(png: bytes, room: str):
+    """찍힌 화면을 AI 로 읽어 새 메시지·발주를 저장. 같은 메시지(보낸 사람·시각·글자)는 한 번만."""
+    if not KAKAO_LOCK.acquire(blocking=False):
+        return
+    try:
+        msgs = ai_mail.extract_kakao(png, room, date.today().isoformat())
+        new_orders = []
+        with db() as c:
+            _kakao_table(c)
+            for m in msgs:
+                text = (m.get("text") or "").strip()
+                if not text:
+                    continue
+                sent = f"{m.get('date') or ''} {m.get('time') or ''}".strip()
+                flat = re.sub(r"\s+", "", text)
+                key = hashlib.sha1(f"{room}|{m.get('sender')}|{sent}|{flat}".encode()).hexdigest()
+                cur = c.execute("INSERT OR IGNORE INTO kakao_msgs (room, mkey, sender, sent_at, text, is_order, order_json, created_at)"
+                                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                (room, key, m.get("sender") or "", sent, text, 1 if m.get("is_order") else 0,
+                                 json.dumps(m.get("order") or {}, ensure_ascii=False), now()))
+                if cur.rowcount and m.get("is_order"):
+                    new_orders.append((m.get("sender") or "", text))
+            set_setting(c, "kakao_read_at", now())
+            set_setting(c, "kakao_error", "")
+            if new_orders:
+                for a in c.execute("SELECT id FROM users WHERE role = 'admin' AND active = 1").fetchall():
+                    for who, t in new_orders:
+                        notify(c, a[0], f"📥 {room} 발주: {who} — {t[:60]}")
+                    push_async(a[0], {"title": f"📥 {room} 새 발주 {len(new_orders)}건", "body": new_orders[0][1][:80], "url": "/#kakao"})
+    except Exception as e:
+        with db() as c:
+            set_setting(c, "kakao_error", f"{now()} {str(e)[:300]}")
+    finally:
+        KAKAO_LOCK.release()
+
+
+@app.get("/api/kakao/config")
+def kakao_config(_: dict = Depends(upload_user)):
+    with db() as c:
+        return _kakao_cfg(c)
+
+
+@app.post("/api/kakao/snap")
+async def kakao_snap(file: Optional[UploadFile] = File(None), status: str = Form(""), user: dict = Depends(upload_user)):
+    """PC 가 1분마다: 창을 찍었으면 file(PNG), 못 찍었으면 status(이유)만."""
+    with db() as c:
+        cfg = _kakao_cfg(c)
+        set_setting(c, "kakao_seen_at", now())
+        msg = {"nowin": f"카톡 '{cfg['room']}' 방 창을 찾지 못했습니다 — 그 PC 에서 방을 따로 창으로 열어 두세요.",
+               "min": f"'{cfg['room']}' 창이 최소화되어 있어 못 찍습니다 — 작업표시줄에서 다시 띄워 두세요."}.get(status, "ok")
+        set_setting(c, "kakao_pc_status", "ok" if file else msg)
+    if not file:
+        return {"ok": True}
+    png = await file.read()
+    if len(png) > 15 * 1024 * 1024 or png[:8] != b"\x89PNG\r\n\x1a\n":
+        raise HTTPException(400, "PNG 그림이 아닙니다.")
+    h = hashlib.sha1(png).hexdigest()
+    with db() as c:
+        same = get_setting(c, "kakao_hash", "") == h
+        set_setting(c, "kakao_hash", h)
+        set_setting(c, "kakao_snap_at", now())
+    KAKAO_PNG.write_bytes(png)
+    if not same and cfg["enabled"] and cfg["ai"] and ai_mail.enabled():
+        threading.Thread(target=_kakao_read, args=(png, cfg["room"]), daemon=True).start()
+    return {"ok": True, "same": same}
+
+
+@app.get("/api/kakao/snap.png")
+def kakao_snap_png(_: dict = Depends(current_user)):
+    if not KAKAO_PNG.exists():
+        raise HTTPException(404, "아직 찍힌 화면이 없습니다.")
+    return Response(content=KAKAO_PNG.read_bytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/kakao")
+def kakao_list(show: str = "orders", user: dict = Depends(current_user)):
+    with db() as c:
+        _kakao_table(c)
+        where = "WHERE is_order = 1" if show == "orders" else ""
+        rows = [dict(r) for r in c.execute(f"SELECT * FROM kakao_msgs {where} ORDER BY sent_at DESC, id DESC LIMIT 200")]
+        for r in rows:
+            r["order"] = json.loads(r.pop("order_json") or "{}")
+        return {**_kakao_cfg(c), "snap_at": get_setting(c, "kakao_snap_at", ""), "seen_at": get_setting(c, "kakao_seen_at", ""),
+                "pc_status": get_setting(c, "kakao_pc_status", ""), "read_at": get_setting(c, "kakao_read_at", ""),
+                "error": get_setting(c, "kakao_error", ""), "ai_ready": ai_mail.enabled(), "rows": rows,
+                "has_snap": KAKAO_PNG.exists()}
+
+
+@app.post("/api/kakao/settings")
+def kakao_settings(body: dict, _: dict = Depends(admin_user)):
+    with db() as c:
+        if "room" in body:
+            set_setting(c, "kakao_room", str(body["room"]).strip()[:60] or "켐코스")
+        for k in ("enabled", "ai"):
+            if k in body:
+                set_setting(c, "kakao_on" if k == "enabled" else "kakao_ai", "1" if body[k] else "0")
+        return _kakao_cfg(c)
+
+
+@app.post("/api/kakao/{mid}")
+def kakao_update(mid: int, body: dict, _: dict = Depends(current_user)):
+    with db() as c:
+        _kakao_table(c)
+        if body.get("status") in ("new", "done", "ignored"):
+            c.execute("UPDATE kakao_msgs SET status = ? WHERE id = ?", (body["status"], mid))
+        if "order" in body:
+            c.execute("UPDATE kakao_msgs SET order_json = ?, is_order = 1 WHERE id = ?",
+                      (json.dumps(body["order"], ensure_ascii=False), mid))
+        if body.get("is_order") is False:
+            c.execute("UPDATE kakao_msgs SET is_order = 0 WHERE id = ?", (mid,))
+    return {"ok": True}
+
+
+@app.post("/api/kakao-reread")
+def kakao_reread(_: dict = Depends(admin_user)):
+    if not KAKAO_PNG.exists():
+        raise HTTPException(404, "아직 찍힌 화면이 없습니다.")
+    if not ai_mail.enabled():
+        raise HTTPException(400, "AI 키가 없습니다 (설정에서 Anthropic 키를 넣어 주세요).")
+    with db() as c:
+        room = _kakao_cfg(c)["room"]
+    threading.Thread(target=_kakao_read, args=(KAKAO_PNG.read_bytes(), room), daemon=True).start()
+    return {"ok": True}
+
+
 if __name__ == "__main__":
     uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8100")),
                 proxy_headers=True, forwarded_allow_ips="127.0.0.1")
