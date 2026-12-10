@@ -1397,7 +1397,7 @@ async function openTask(id) {
 const MAIL_TOPICS = {import: '🚢 수입·통관', freight: '✈️ 운임 문의', overseas: '🌏 해외 영업', order: '🧾 발주 문의', finance: '💳 회계·결제', quality: '🧪 샘플·품질', etc: '📁 기타'};
 // ---- 🖼 PDF → 그림: 필증·인보이스 PDF 를 쪽마다 JPG/PNG 로 (메일·카톡에 붙이기 좋게)
 function renderPdfImg() {
-  const o = state.pdfimg ||= {fmt: 'jpg', dpi: 150, mode: 'pages', split: true};
+  const o = state.pdfimg ||= {fmt: 'jpg', dpi: 150, mode: 'pages', split: true, mask: true};
   $('#main').innerHTML = `<div class="card" style="max-width:760px">
     <h3 style="margin-top:0">🖼 PDF → 그림</h3>
     <div class="muted" style="font-size:13px;margin-bottom:12px;line-height:1.6">수입신고필증·인보이스 같은 PDF를 쪽마다 그림(JPG/PNG)으로 바꿉니다. 여러 쪽이면 ZIP 으로 묶어서 받거나 한 장으로 이어 붙일 수 있어요.<br>
@@ -1440,7 +1440,7 @@ function renderPdfImg() {
         const a = Object.assign(document.createElement('a'), {href: url, download: name});
         document.body.appendChild(a); a.click(); a.remove();
         const isImg = blob.type.startsWith('image/');
-        line.innerHTML = `✅ <b>${esc(f.name)}</b> → <a href="${url}" download="${esc(name)}">${esc(name)}</a> <span class="muted">(${res.headers.get('X-Pages') || 1}장 · ${(blob.size / 1024 / 1024).toFixed(1)}MB)</span>`
+        line.innerHTML = `✅ <b>${esc(f.name)}</b> → <a href="${url}" download="${esc(name)}">${esc(name)}</a> <span class="muted">(${res.headers.get('X-Pages') || 1}장 · ${(blob.size / 1024 / 1024).toFixed(1)}MB${o.mask && res.headers.get('X-Masked') === '0' ? ' · 필증·확인증이 아니라 값은 그대로' : ''})</span>`
           + (isImg ? `<div style="margin-top:6px"><img src="${url}" style="max-width:100%;max-height:360px;border:1px solid var(--line,#ddd)"></div>` : '');
       } catch (e) {
         line.innerHTML = `❌ <b>${esc(f.name)}</b> <span class="down">${esc(e.message)}</span>`;

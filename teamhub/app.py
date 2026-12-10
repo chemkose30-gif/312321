@@ -9164,8 +9164,8 @@ def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pa
                 txt += tp.get_text_range()
                 tp.close()
             kind = pdf_mask.doc_kind(txt)
-            if mask and not kind:
-                raise HTTPException(400, "값 가리기는 수입신고필증·수입신고확인증(UNI-PASS·식약처 PDF)만 됩니다. 체크를 끄고 다시 해 주세요.")
+            if not kind:                  # 필증·확인증이 아니면 가리지 않고 그대로 바꿈 (값 가리기가 기본이라)
+                mask = False
         plan = None                       # [(이름, 쪽, 지울 범위)]
         if split and kind == "decl":
             plan = pdf_mask.split_plan(pdf, idx)
@@ -9196,6 +9196,19 @@ def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pa
             im.convert("RGB").save(b, "JPEG", quality=90, optimize=True)
         return b.getvalue()
 
+    res = _PdfOut()
+    res.masked = bool(kind and mask)
+    res.extend(_pdf_out(plan, imgs, idx, fmt, mode, dpi, enc))
+    return res
+
+
+class _PdfOut(list):
+    masked = False
+
+
+def _pdf_out(plan, imgs, idx, fmt, mode, dpi, enc):
+    import io
+    from PIL import Image
     if plan is not None:                  # 이름 붙인 파일들 (그림 PDF 도 품목마다 한 파일)
         return [("", enc(im), nm) for (nm, _, _), im in zip(plan, imgs)]
     if fmt == "pdf":                       # 그림으로 만든 PDF (쪽마다 그림 한 장 — 어떤 뷰어에서도 똑같이 보이고 글자를 못 고침)
@@ -9236,6 +9249,7 @@ async def tool_pdf_to_image(file: UploadFile = File(...), fmt: str = Form("jpg")
     masked = on(mask)
     stem = re.sub(r"\.pdf$", "", file.filename or "그림", flags=re.I) or "그림"
     out = await asyncio.to_thread(pdf_to_images, data, fmt, dpi, mode, pages, masked, on(split))
+    masked = out.masked
     if masked and not out[0][2]:
         stem += "_가림"
     named = bool(out[0][2])
@@ -9249,7 +9263,7 @@ async def tool_pdf_to_image(file: UploadFile = File(...), fmt: str = Form("jpg")
                 z.writestr(f"{nm or stem + tail}.{fmt}", b)
         name, media, body = f"{stem}_그림.zip", "application/zip", buf.getvalue()
     return Response(content=body, media_type=media, headers={
-        "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name), "X-Pages": str(len(out))})
+        "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name), "X-Pages": str(len(out)), "X-Masked": "1" if masked else "0"})
 
 
 if __name__ == "__main__":
