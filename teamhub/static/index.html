@@ -2659,7 +2659,7 @@ async function openInvSettings() {
   const s = await api('/api/inventory/settings');
   const host = location.origin;
   // 사무실 PC에서 도는 PowerShell 스크립트. -Install 로 실행하면 작업 스케줄러에 매일 등록까지 한다.
-  const script = (key, time, invDir, ledDir, inbDir, costDir, settleDir, impTplDir, impDocDir, salesPath) => `param([switch]$Install, [switch]$Pull, [switch]$Kakao)
+  const script = (key, time, invDir, ledDir, inbDir, costDir, settleDir, impTplDir, impDocDir, salesPath) => `param([switch]$Install, [switch]$Pull, [switch]$Kakao, [switch]$KakaoTest)
 # TeamHub 자동 업로드: 폴더마다 파일 이름의 날짜가 가장 최근인 엑셀을 올립니다
 # (예: 재고 2026.10.01.xlsx → 다음 날 재고 2026.10.02.xlsx 가 생기면 그 파일. 날짜가 없으면 수정한 시각 기준)
 $jobs = @(
@@ -2685,8 +2685,12 @@ if ($Install) {
   # 카톡 발주방 보기: 윈도우에 로그인할 때마다 숨겨서 시작 (1분마다 그 방 창만 찍음)
   $vbs = Join-Path ([Environment]::GetFolderPath('Startup')) 'TeamHub Kakao.vbs'
   Set-Content -LiteralPath $vbs -Value 'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\TeamHub\\teamhub_inventory.ps1 -Kakao", 0, False' -Encoding ASCII
+  Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*teamhub_inventory.ps1 -Kakao' -or $_.CommandLine -like '*teamhub_inventory.ps1 -Kakao"*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }   # 예전 것 끄고 새로
   Start-Process wscript.exe -ArgumentList ('"' + $vbs + '"')
   Say "카톡 발주방 보기 시작 (윈도우 로그인할 때마다 자동)"
+  $tc = Join-Path ([Environment]::GetFolderPath('Desktop')) 'TeamHub 카톡 테스트.cmd'
+  [IO.File]::WriteAllText($tc, ('@echo off' + [Environment]::NewLine + 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\\TeamHub\\teamhub_inventory.ps1 -KakaoTest' + [Environment]::NewLine), [Text.Encoding]::Default)
+  Say "바탕화면에 'TeamHub 카톡 테스트' 를 만들었습니다 (더블클릭하면 켐코스 창을 한 번 찍어 봄)"
 }
 $costDir = ("${(costDir || '').replace(/"/g, '')}" -split ';')[0].Trim()   # 만든 원가계산서는 첫 폴더에 저장
 $impTplDir = "${(impTplDir || '').replace(/"/g, '')}"
@@ -2724,10 +2728,48 @@ function Pull-Costs {
   }
 }
 if ($Pull) { Pull-Costs; exit }
-function Kakao-Watch {
-  $mtx = New-Object System.Threading.Mutex($false, 'TeamHubKakao')
-  if (-not $mtx.WaitOne(0)) { return }   # 이미 돌고 있음
+function Kakao-Once($test) {
+  # 한 번: 켐코스 방 창을 찾아 찍고 올림. 못 찾으면 이 PC 에 열린 카톡 창 제목들을 같이 알려 줌
+  $cfg = Invoke-RestMethod -Uri "${host}/api/kakao/config" -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 30
+  if (-not $cfg.enabled) { if ($test) { Write-Host "TeamHub 에서 꺼져 있습니다 (카톡 발주 → 설정)" }; return 300 }
+  $room = "$($cfg.room)".Trim()
+  $wins = @([THWin]::List() | Where-Object { $p = [uint32]0; [THWin]::GetWindowThreadProcessId($_.Handle, [ref]$p) | Out-Null; (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName -like 'KakaoTalk*' })
+  $hit = @($wins | Where-Object { $_.Title.Trim() -eq $room })
+  if (-not $hit) { $hit = @($wins | Where-Object { $_.Title -like "*$room*" }) }
+  if ($test) { Write-Host ("찾는 방: " + $room); Write-Host ("열린 카톡 창: " + (($wins | ForEach-Object { "[" + $_.Title + "]" }) -join ' ')) }
+  $st = ''
+  if (-not $hit) {
+    $names = (($wins | ForEach-Object { $_.Title }) -join ' | ')
+    $st = 'nowin:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($names))   # 한글이 깨지지 않게
+  } elseif ([THWin]::IsIconic($hit[0].Handle)) { $st = 'min' }
+  if ($st) {
+    if ($test) { Write-Host ("못 찍음: " + $(if ($st -eq 'min') { '창이 최소화되어 있음' } else { "'" + $room + "' 창을 못 찾음" })) }
+    Invoke-RestMethod -Method Post -Uri "${host}/api/kakao/snap" -Headers @{ 'X-Upload-Key' = $key } -Body @{ status = $st } -TimeoutSec 30 | Out-Null
+    return 60
+  }
+  $h = $hit[0].Handle
+  $r = New-Object THWin+RECT
+  [THWin]::GetWindowRect($h, [ref]$r) | Out-Null
+  $bmp = New-Object System.Drawing.Bitmap ([Math]::Max(1, $r.R - $r.L)), ([Math]::Max(1, $r.B - $r.T))
+  $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
+  [THWin]::PrintWindow($h, $dc, 2) | Out-Null   # 2 = 다른 창에 가려져 있어도 창 내용 그대로
+  $g.ReleaseHdc($dc); $g.Dispose()
+  $tmp = Join-Path $env:TEMP 'teamhub_kakao.png'
+  $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+  $md5 = (Get-FileHash -LiteralPath $tmp -Algorithm MD5).Hash
+  if ($test -or $md5 -ne $script:kakaoLast) {   # 바뀌었을 때만 올림
+    $out = curl.exe -s -X POST -w "|%{http_code}" -H "X-Upload-Key: $key" -F "file=@$tmp;type=image/png" "${host}/api/kakao/snap"
+    if (("$out" -split '\\|')[-1] -eq '200') { $script:kakaoLast = $md5; if ($test) { Write-Host "찍어서 올림 → TeamHub 카톡 발주 화면에서 확인하세요" } }
+    else { Say "[카톡] 올리기 실패: $out" }
+  } else {
+    Invoke-RestMethod -Method Post -Uri "${host}/api/kakao/snap" -Headers @{ 'X-Upload-Key' = $key } -Body @{ status = 'ok' } -TimeoutSec 30 | Out-Null
+  }
+  return 60
+}
+function Kakao-Init {
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
   Add-Type -AssemblyName System.Drawing
+  if (-not ('THWin' -as [type])) {
   Add-Type @"
 using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
 public class THWin {
@@ -2741,47 +2783,34 @@ public class THWin {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   public struct RECT { public int L, T, R, B; }
-  public static List<IntPtr> Find(string title) {
-    var list = new List<IntPtr>();
-    EnumWindows((h, l) => { if (IsWindowVisible(h)) { var sb = new StringBuilder(256); GetWindowText(h, sb, 256); if (sb.ToString().Trim() == title) list.Add(h); } return true; }, IntPtr.Zero);
+  public class Win { public IntPtr Handle; public string Title; }
+  public static List<Win> List() {
+    var list = new List<Win>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (IsWindowVisible(h)) { var sb = new StringBuilder(512); GetWindowText(h, sb, 512); var t = sb.ToString(); if (t.Length > 0) list.Add(new Win { Handle = h, Title = t }); }
+      return true; }, IntPtr.Zero);
     return list;
   }
 }
 "@
+  }
   [THWin]::SetProcessDPIAware() | Out-Null
-  $last = ''
+}
+function Kakao-Watch {
+  $mtx = New-Object System.Threading.Mutex($false, 'TeamHubKakao')
+  if (-not $mtx.WaitOne(0)) { return }   # 이미 돌고 있음
+  try { Kakao-Init } catch { Say "[카톡] 준비 실패: $($_.Exception.Message)"; return }
+  Say "[카톡] 보기 시작"
+  $script:kakaoLast = ''
   while ($true) {
     $wait = 60
-    try {
-      $cfg = Invoke-RestMethod -Uri "${host}/api/kakao/config" -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 30
-      if (-not $cfg.enabled) { $wait = 300 } else {
-        $hs = @([THWin]::Find($cfg.room) | Where-Object { $p = [uint32]0; [THWin]::GetWindowThreadProcessId($_, [ref]$p) | Out-Null; (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName -eq 'KakaoTalk' })
-        $st = ''
-        if (-not $hs) { $st = 'nowin' }                       # 방 창이 없음
-        elseif ([THWin]::IsIconic($hs[0])) { $st = 'min' }    # 최소화됨
-        if ($st) {
-          Invoke-RestMethod -Method Post -Uri "${host}/api/kakao/snap" -Headers @{ 'X-Upload-Key' = $key } -Body @{ status = $st } -TimeoutSec 30 | Out-Null
-        } else {
-          $r = New-Object THWin+RECT
-          [THWin]::GetWindowRect($hs[0], [ref]$r) | Out-Null
-          $bmp = New-Object System.Drawing.Bitmap ([Math]::Max(1, $r.R - $r.L)), ([Math]::Max(1, $r.B - $r.T))
-          $g = [System.Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
-          [THWin]::PrintWindow($hs[0], $dc, 2) | Out-Null   # 2 = 다른 창에 가려져 있어도 창 내용 그대로
-          $g.ReleaseHdc($dc); $g.Dispose()
-          $tmp = Join-Path $env:TEMP 'teamhub_kakao.png'
-          $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
-          $md5 = (Get-FileHash -LiteralPath $tmp -Algorithm MD5).Hash
-          if ($md5 -ne $last) {   # 바뀌었을 때만 올림
-            $out = curl.exe -s -X POST -w "|%{http_code}" -H "X-Upload-Key: $key" -F "file=@$tmp;type=image/png" "${host}/api/kakao/snap"
-            if (("$out" -split '\\|')[-1] -eq '200') { $last = $md5 } else { Say "[카톡] 올리기 실패: $out" }
-          } else {
-            Invoke-RestMethod -Method Post -Uri "${host}/api/kakao/snap" -Headers @{ 'X-Upload-Key' = $key } -Body @{ status = 'ok' } -TimeoutSec 30 | Out-Null
-          }
-        }
-      }
-    } catch { Say "[카톡] $($_.Exception.Message)" }
+    try { $wait = Kakao-Once $false } catch { Say "[카톡] $($_.Exception.Message)" }
     Start-Sleep -Seconds $wait
   }
+}
+if ($KakaoTest) {
+  try { Kakao-Init; Kakao-Once $true | Out-Null } catch { Write-Host ("오류: " + $_.Exception.Message) }
+  Write-Host ""; Read-Host "엔터를 누르면 닫힙니다"; exit
 }
 if ($Kakao) { Kakao-Watch; exit }
 function Get-FileDate($name) {

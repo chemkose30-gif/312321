@@ -9332,7 +9332,16 @@ async def kakao_snap(file: Optional[UploadFile] = File(None), status: str = Form
     with db() as c:
         cfg = _kakao_cfg(c)
         set_setting(c, "kakao_seen_at", now())
-        msg = {"nowin": f"카톡 '{cfg['room']}' 방 창을 찾지 못했습니다 — 그 PC 에서 방을 따로 창으로 열어 두세요.",
+        seen = ""
+        if status.startswith("nowin:"):          # PC 에 열린 카톡 창 제목들 (base64)
+            import base64
+            try:
+                seen = base64.b64decode(status[6:]).decode("utf-8", "ignore")[:300]
+            except Exception:
+                seen = ""
+            status = "nowin"
+        msg = {"nowin": f"카톡 '{cfg['room']}' 방 창을 찾지 못했습니다 — 그 PC 에서 방을 따로 창으로 열어 두세요."
+                        + (f" (지금 열린 카톡 창: {seen})" if seen else " (지금 열린 카톡 창이 없습니다 — 카톡이 켜져 있나요?)"),
                "min": f"'{cfg['room']}' 창이 최소화되어 있어 못 찍습니다 — 작업표시줄에서 다시 띄워 두세요."}.get(status, "ok")
         set_setting(c, "kakao_pc_status", "ok" if file else msg)
     if not file:
