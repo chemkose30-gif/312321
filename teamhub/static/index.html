@@ -268,6 +268,7 @@ td.money{text-align:right;font-variant-numeric:tabular-nums}
       <button data-view="analytics">📊 매출분석</button>
       <button data-view="profit" class="profit-only">💰 이익분석</button>
       <button data-view="master">🗂 거래처·품목</button>
+      <button data-view="pdfimg">🖼 PDF→그림</button>
       <button data-view="users" class="admin-only">👥 직원관리</button>
     </nav>
     <div class="hdr-right">
@@ -414,7 +415,7 @@ function go(view) {
   if (view === 'profit' && !state.me.can_profit) view = 'dashboard';
   state.view = view;
   $$('#nav button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
-  const pages = {dashboard: renderDashboard, calendar: renderCalendar, tasks: renderTasks, quotes: renderQuotes, statements: renderQuotes, shipments: renderShipments, mailin: renderMailin, analytics: renderAnalytics, inventory: renderInventory, profit: renderProfit, master: renderMaster, users: renderUsers};
+  const pages = {dashboard: renderDashboard, calendar: renderCalendar, tasks: renderTasks, quotes: renderQuotes, statements: renderQuotes, shipments: renderShipments, mailin: renderMailin, analytics: renderAnalytics, inventory: renderInventory, profit: renderProfit, master: renderMaster, users: renderUsers, pdfimg: renderPdfImg};
   (pages[view] || renderDashboard)();
 }
 
@@ -1362,6 +1363,63 @@ async function openTask(id) {
 
 // ===================================================== users (admin)
 const MAIL_TOPICS = {import: '🚢 수입·통관', freight: '✈️ 운임 문의', overseas: '🌏 해외 영업', order: '🧾 발주 문의', finance: '💳 회계·결제', quality: '🧪 샘플·품질', etc: '📁 기타'};
+// ---- 🖼 PDF → 그림: 필증·인보이스 PDF 를 쪽마다 JPG/PNG 로 (메일·카톡에 붙이기 좋게)
+function renderPdfImg() {
+  const o = state.pdfimg ||= {fmt: 'jpg', dpi: 150, mode: 'pages'};
+  $('#main').innerHTML = `<div class="card" style="max-width:760px">
+    <h3 style="margin-top:0">🖼 PDF → 그림</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:12px;line-height:1.6">수입신고필증·인보이스 같은 PDF를 쪽마다 그림(JPG/PNG)으로 바꿉니다. 여러 쪽이면 ZIP 으로 묶어서 받거나 한 장으로 이어 붙일 수 있어요.<br>
+      <b>그림 PDF</b>는 쪽마다 그림으로 바꾼 PDF예요 — 어떤 프로그램에서 열어도 칸 안의 값까지 똑같이 보이고, 고칠 수 없게 보낼 때 좋아요.<br>
+      파일은 바꾸는 데만 쓰고 팀허브에 저장하지 않습니다.</div>
+    <label id="piDrop" style="display:block;border:2px dashed var(--line,#ccc);border-radius:10px;padding:28px;text-align:center;cursor:pointer;margin-bottom:12px">
+      <b>여기에 PDF를 끌어다 놓거나 눌러서 고르기</b><br><span class="muted" style="font-size:12px">여러 개를 한꺼번에 골라도 됩니다</span>
+      <input type="file" id="piFile" accept=".pdf,application/pdf" multiple hidden></label>
+    <div class="row" style="gap:12px;flex-wrap:wrap;align-items:flex-end">
+      <div><label>형식</label><select id="piFmt" style="width:auto"><option value="jpg" ${o.fmt === 'jpg' ? 'selected' : ''}>JPG (용량 작음)</option><option value="png" ${o.fmt === 'png' ? 'selected' : ''}>PNG (선명함)</option><option value="pdf" ${o.fmt === 'pdf' ? 'selected' : ''}>그림 PDF (쪽마다 그림으로 된 PDF)</option></select></div>
+      <div><label>선명도</label><select id="piDpi" style="width:auto">${[[100, '보통 (100)'], [150, '선명 (150)'], [200, '아주 선명 (200)'], [300, '인쇄용 (300)']].map(([v, t]) => `<option value="${v}" ${+o.dpi === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+      <div><label>여러 쪽일 때</label><select id="piMode" style="width:auto"><option value="pages" ${o.mode === 'pages' ? 'selected' : ''}>쪽마다 한 장씩 (ZIP)</option><option value="one" ${o.mode === 'one' ? 'selected' : ''}>한 장으로 이어 붙이기</option></select></div>
+      <div><label>쪽 <small class="muted">(비우면 전부, 예: 1-3,5)</small></label><input id="piPages" placeholder="전부" style="width:120px"></div>
+    </div>
+    <div id="piOut" style="margin-top:14px"></div></div>`;
+  const opts = () => { o.fmt = $('#piFmt').value; o.dpi = +$('#piDpi').value; o.mode = $('#piMode').value; };
+  ['#piFmt', '#piDpi', '#piMode'].forEach(k => $(k).onchange = opts);
+  const run = async files => {
+    files = [...files].filter(f => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+    if (!files.length) return toast('PDF 파일을 골라 주세요.');
+    opts();
+    const out = $('#piOut');
+    out.innerHTML = '';
+    for (const [i, f] of files.entries()) {
+      const line = document.createElement('div');
+      line.style.cssText = 'padding:6px 0;border-bottom:1px solid var(--line,#eee);font-size:13px';
+      line.textContent = `바꾸는 중… ${i + 1}/${files.length} ${f.name}`;
+      out.appendChild(line);
+      const fd = new FormData();
+      fd.append('file', f); fd.append('fmt', o.fmt); fd.append('dpi', o.dpi); fd.append('mode', o.mode); fd.append('pages', $('#piPages').value.trim());
+      try {
+        const res = await fetch('/api/tools/pdf-to-image', {method: 'POST', headers: {Authorization: 'Bearer ' + state.token}, body: fd});
+        if (!res.ok) throw new Error(await res.json().then(j => j.detail).catch(() => '') || `실패 (${res.status})`);
+        const blob = await res.blob();
+        const cd = res.headers.get('Content-Disposition') || '';
+        const name = decodeURIComponent((cd.match(/filename\*=UTF-8''([^;]+)/) || [])[1] || f.name.replace(/\.pdf$/i, '') + '.' + o.fmt);
+        const url = URL.createObjectURL(blob);
+        const a = Object.assign(document.createElement('a'), {href: url, download: name});
+        document.body.appendChild(a); a.click(); a.remove();
+        const isImg = blob.type.startsWith('image/');
+        line.innerHTML = `✅ <b>${esc(f.name)}</b> → <a href="${url}" download="${esc(name)}">${esc(name)}</a> <span class="muted">(${res.headers.get('X-Pages') || 1}장 · ${(blob.size / 1024 / 1024).toFixed(1)}MB)</span>`
+          + (isImg ? `<div style="margin-top:6px"><img src="${url}" style="max-width:100%;max-height:360px;border:1px solid var(--line,#ddd)"></div>` : '');
+      } catch (e) {
+        line.innerHTML = `❌ <b>${esc(f.name)}</b> <span class="down">${esc(e.message)}</span>`;
+      }
+    }
+  };
+  $('#piFile').onchange = e => { run(e.target.files); e.target.value = ''; };
+  const drop = $('#piDrop');
+  drop.ondragover = e => { e.preventDefault(); drop.style.background = 'var(--bg,#f5f5f5)'; };
+  drop.ondragleave = () => { drop.style.background = ''; };
+  drop.ondrop = e => { e.preventDefault(); drop.style.background = ''; run(e.dataTransfer.files); };
+}
+
 async function renderUsers() {
   state.users = await api('/api/users');
   $('#main').innerHTML = `<div class="card">

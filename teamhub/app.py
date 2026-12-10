@@ -9119,6 +9119,103 @@ def sales_auto_now(user: dict = Depends(admin_user)):
     return r
 
 
+# ---- 🖼 PDF → 그림: PDF 쪽마다 JPG/PNG 로 (여러 쪽이면 ZIP, 또는 한 장으로 이어 붙이기)
+def _parse_pages(spec: str, n: int) -> list:
+    """'1-3,5' → [0,1,2,4] (빈칸이면 전부)."""
+    spec = (spec or "").replace(" ", "")
+    if not spec:
+        return list(range(n))
+    out = []
+    for part in spec.split(","):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            raise HTTPException(400, f"쪽 번호를 알 수 없습니다: {part} (예: 1-3,5)")
+        a, b = int(m[1]), int(m[2] or m[1])
+        out += [i - 1 for i in range(min(a, b), max(a, b) + 1) if 1 <= i <= n]
+    if not out:
+        raise HTTPException(400, f"이 PDF는 {n}쪽입니다.")
+    return list(dict.fromkeys(out))
+
+
+def pdf_to_images(data: bytes, fmt: str = "jpg", dpi: int = 150, mode: str = "pages", pages: str = "") -> list:
+    """[(파일 이름 꼬리, 그림 바이트)] — mode 'one' 이면 모든 쪽을 세로로 이어 붙인 한 장."""
+    import io
+    import pypdfium2 as pdfium
+    from PIL import Image
+    try:
+        pdf = pdfium.PdfDocument(data)
+    except Exception:
+        raise HTTPException(400, "PDF를 열지 못했습니다 (암호가 걸렸거나 깨진 파일일 수 있음).")
+    try:
+        idx = _parse_pages(pages, len(pdf))
+        if len(idx) > 300:
+            raise HTTPException(400, "한 번에 300쪽까지 바꿀 수 있습니다.")
+        dpi = max(72, min(int(dpi or 150), 400))
+        imgs = []
+        for i in idx:
+            im = pdf[i].render(scale=dpi / 72).to_pil()
+            imgs.append(im.convert("RGB") if fmt != "png" or im.mode not in ("RGB", "RGBA", "L") else im)
+    finally:
+        pdf.close()
+
+    def enc(im):
+        b = io.BytesIO()
+        if fmt == "png":
+            im.save(b, "PNG", optimize=True)
+        else:
+            im.convert("RGB").save(b, "JPEG", quality=90, optimize=True)
+        return b.getvalue()
+
+    if fmt == "pdf":                       # 그림으로 만든 PDF (쪽마다 그림 한 장 — 어떤 뷰어에서도 똑같이 보이고 글자를 못 고침)
+        b = io.BytesIO()
+        rgb = [im.convert("RGB") for im in imgs]
+        rgb[0].save(b, "PDF", save_all=True, append_images=rgb[1:], resolution=dpi)
+        return [("", b.getvalue())]
+    if mode == "one" and len(imgs) > 1:
+        w = max(im.width for im in imgs)
+        total = sum(im.height for im in imgs) + 20 * (len(imgs) - 1)
+        k = min(1.0, 60000 / total)            # 너무 길면 줄여서 (그림 프로그램이 열 수 있게)
+        if k < 1:
+            imgs = [im.resize((max(1, int(im.width * k)), max(1, int(im.height * k)))) for im in imgs]
+            w = max(im.width for im in imgs)
+        gap = int(20 * k)
+        sheet = Image.new("RGB", (w, sum(im.height for im in imgs) + gap * (len(imgs) - 1)), "white")
+        y = 0
+        for im in imgs:
+            sheet.paste(im.convert("RGB"), ((w - im.width) // 2, y))
+            y += im.height + gap
+        return [("", enc(sheet))]
+    return [(f"_{i + 1}" if len(imgs) > 1 else "", enc(im)) for i, im in zip(idx, imgs)]
+
+
+@app.post("/api/tools/pdf-to-image")
+async def tool_pdf_to_image(file: UploadFile = File(...), fmt: str = Form("jpg"), dpi: int = Form(150),
+                            mode: str = Form("pages"), pages: str = Form(""), user: dict = Depends(current_user)):
+    import io
+    import zipfile
+    data = await file.read()
+    if len(data) > 80 * 1024 * 1024:
+        raise HTTPException(400, "80MB 보다 큰 PDF는 바꿀 수 없습니다.")
+    if data[:5] != b"%PDF-" and b"%PDF-" not in data[:1024]:
+        raise HTTPException(400, "PDF 파일이 아닙니다.")
+    fmt = fmt if fmt in ("png", "pdf") else "jpg"
+    stem = re.sub(r"\.pdf$", "", file.filename or "그림", flags=re.I) or "그림"
+    out = await asyncio.to_thread(pdf_to_images, data, fmt, dpi, mode, pages)
+    if fmt == "pdf":
+        name, media, body = f"{stem}_그림.pdf", "application/pdf", out[0][1]
+    elif len(out) == 1:
+        name, media = f"{stem}{out[0][0]}.{fmt}", "image/png" if fmt == "png" else "image/jpeg"
+        body = out[0][1]
+    else:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:   # 그림은 이미 압축돼 있음
+            for tail, b in out:
+                z.writestr(f"{stem}{tail}.{fmt}", b)
+        name, media, body = f"{stem}_그림.zip", "application/zip", buf.getvalue()
+    return Response(content=body, media_type=media, headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name), "X-Pages": str(len(out))})
+
+
 if __name__ == "__main__":
     uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8100")),
                 proxy_headers=True, forwarded_allow_ips="127.0.0.1")

@@ -7,3 +7,5 @@ cryptography
 anthropic
 playwright
 pypdf
+pypdfium2
+pillow
