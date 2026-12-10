@@ -9303,8 +9303,10 @@ def _kakao_read(png: bytes, room: str):
                 sent = f"{m.get('date') or ''} {m.get('time') or ''}".strip()
                 flat = re.sub(r"\s+", "", text)
                 key = hashlib.sha1(f"{room}|{m.get('sender')}|{sent}|{flat}".encode()).hexdigest()
-                cur = c.execute("INSERT OR IGNORE INTO kakao_msgs (room, mkey, sender, sent_at, text, is_order, order_json, created_at)"
-                                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                # 이미 있는 메시지: 전에 발주로 못 봤던 걸 이번에 발주로 읽으면 바꿈 ('발주 아님'으로 손댄 건 그대로)
+                cur = c.execute("INSERT INTO kakao_msgs (room, mkey, sender, sent_at, text, is_order, order_json, created_at)"
+                                " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(mkey) DO UPDATE SET is_order = 1, order_json = excluded.order_json"
+                                " WHERE kakao_msgs.is_order = 0 AND excluded.is_order = 1 AND kakao_msgs.status != 'ignored'",
                                 (room, key, m.get("sender") or "", sent, text, 1 if m.get("is_order") else 0,
                                  json.dumps(m.get("order") or {}, ensure_ascii=False), now()))
                 if cur.rowcount and m.get("is_order"):
@@ -9435,7 +9437,9 @@ def kakao_update(mid: int, body: dict, _: dict = Depends(current_user)):
             c.execute("UPDATE kakao_msgs SET order_json = ?, is_order = 1 WHERE id = ?",
                       (json.dumps(body["order"], ensure_ascii=False), mid))
         if body.get("is_order") is False:
-            c.execute("UPDATE kakao_msgs SET is_order = 0 WHERE id = ?", (mid,))
+            c.execute("UPDATE kakao_msgs SET is_order = 0, status = 'ignored' WHERE id = ?", (mid,))
+        if body.get("is_order") is True:
+            c.execute("UPDATE kakao_msgs SET is_order = 1, status = 'new' WHERE id = ?", (mid,))
     return {"ok": True}
 
 

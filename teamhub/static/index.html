@@ -1487,6 +1487,7 @@ async function renderKakao() {
         <div class="row" style="gap:8px;flex-wrap:wrap;font-size:12.5px"><span class="muted">${esc(r.sent_at.slice(5))}</span><b>${esc(r.sender)}</b>
           ${r.is_order ? `<span style="color:${STAT[r.status][1]};font-weight:700">· ${STAT[r.status][0]}</span>` : ''}</div>
         <div style="white-space:pre-wrap;margin:4px 0">${esc(r.text)}</div>
+        ${!r.is_order ? `<button class="btn sm" data-yes="1" style="margin-top:4px">📦 발주로 표시</button>` : ''}
         ${r.is_order ? `<div style="background:var(--bg);border-radius:8px;padding:8px 10px;font-size:13px;line-height:1.6">📦 ${r.order.customer ? `<b>${esc(r.order.customer)}</b> · ` : ''}${items(r.order) || '<span class="muted">품목을 못 읽음</span>'}${r.order.due ? ` · 납기 <b>${esc(r.order.due)}</b>` : ''}${r.order.address ? `<br><small class="muted">📍 ${esc(r.order.address)}</small>` : ''}${r.order.note ? `<br><small class="muted">${esc(r.order.note)}</small>` : ''}</div>
         <div class="row" style="gap:6px;margin-top:6px;flex-wrap:wrap">
           ${r.status !== 'done' ? `<button class="btn sm" data-st="done">✔ 처리함</button>` : ''}
@@ -1513,6 +1514,7 @@ async function renderKakao() {
     .then(r => r.ok ? r.blob() : null).then(b => { const el = $('#kkSnap'); if (b && el) el.innerHTML = `<img src="${URL.createObjectURL(b)}" style="max-width:100%;max-height:520px;border:1px solid var(--line,#ddd);border-radius:6px">`; });
   if ($('#kkReread')) $('#kkReread').onclick = async () => { try { await api('/api/kakao-reread', {method: 'POST'}); toast('읽는 중… 30초쯤 뒤 새로고침'); } catch (e) { toast(e.message); } };
   $$('[data-k] [data-st]').forEach(b => b.onclick = async () => { await api('/api/kakao/' + b.closest('[data-k]').dataset.k, {method: 'POST', body: {status: b.dataset.st}}); renderKakao(); });
+  $$('[data-k] [data-yes]').forEach(b => b.onclick = async () => { await api('/api/kakao/' + b.closest('[data-k]').dataset.k, {method: 'POST', body: {is_order: true}}); k.show = 'orders'; renderKakao(); });
   $$('[data-k] [data-no]').forEach(b => b.onclick = async () => { await api('/api/kakao/' + b.closest('[data-k]').dataset.k, {method: 'POST', body: {is_order: false}}); renderKakao(); });
   if ($('#kkSet')) $('#kkSet').onclick = () => {
     openModal(`<h2>💬 카톡 발주 설정</h2>

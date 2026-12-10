@@ -257,8 +257,11 @@ KAKAO_SYSTEM = """당신은 향료·화학 원료 회사(이알씨)의 업무 �
   - date: 화면의 날짜 구분선 기준 YYYY-MM-DD (보이지 않으면 오늘 날짜 today)
   - time: 말풍선 옆 시각을 24시간 "HH:MM" 으로 (오후 2:05 → "14:05"). 안 보이면 같은 사람의 다음 시각
   - text: 말풍선 글자 그대로 (사진이면 "[사진] " 뒤에 사진 속 글자 요약)
-  - is_order: 우리에게 물건을 주문·발주·출고 요청하는 메시지면 true (단순 대화·문의·인사·확인 답장은 false)
-  - order: is_order 일 때만 — customer(발주처·납품처, 모르면 방 이름), items[{name(품목명 원문), qty(숫자), unit(kg·g·L·ea·drum 등)}],
+  - is_order: 발주·주문·출고 요청이면 true — 거래처가 직접 주문한 말뿐 아니라, 누가(나 포함) 방에 거래처 발주를 전달·정리해
+    올린 메시지도 true. 예: "삼미푸드웰 발주 (납기 12/15)\n1) AITC_5kg\n현재고_0kg\n수입중 차주 500kg 입항" → true,
+    customer "삼미푸드웰", items [{name "AITC", qty 5, unit "kg"}], due 12/15, note "현재고 0kg, 수입중 차주 500kg 입항".
+    "발주", "주문", "출고", "납품", "보내주세요", 품목+수량 목록이 있으면 발주로 봅니다. 단순 대화·문의·인사·확인 답장("네 확인했습니다")은 false
+  - order: is_order 일 때만 — customer(발주처·납품처 — "OO 발주" 의 OO, 모르면 방 이름), items[{name(품목명 원문 — "AITC_5kg" 처럼 붙어 있으면 이름과 수량을 나눔), qty(숫자), unit(kg·g·L·ea·drum 등)}],
     due(납기·출고 희망일 YYYY-MM-DD, 없으면 ""), address(납품 주소, 없으면 ""), note(그 밖의 요청 짧게)
     is_order 가 false 면 customer "" , items [], due "", address "", note ""
 품목명·회사명·숫자는 바꾸지 말고 화면 그대로 적습니다."""
