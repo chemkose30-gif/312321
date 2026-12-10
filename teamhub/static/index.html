@@ -1517,9 +1517,10 @@ async function renderKakao() {
   if ($('#kkSet')) $('#kkSet').onclick = () => {
     openModal(`<h2>💬 카톡 발주 설정</h2>
       <label>지켜볼 단체방 이름 (카톡 창 제목과 똑같이)</label><input id="kkRoom" value="${esc(d.room)}">
+      <label style="margin-top:10px">읽는 AI 모델</label><select id="kkModel">${Object.entries(d.models || {}).map(([v, t]) => `<option value="${v}" ${d.model === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
       <label style="display:flex;gap:6px;align-items:center;margin-top:10px"><input type="checkbox" id="kkOn" style="width:auto" ${d.enabled ? 'checked' : ''}> 켜기</label>
       <div class="actions"><button class="btn" data-close>취소</button><button class="btn primary" id="kkSave">저장</button></div>`, (bg, close) => {
-      $('#kkSave', bg).onclick = async () => { await api('/api/kakao/settings', {method: 'POST', body: {room: $('#kkRoom', bg).value, enabled: $('#kkOn', bg).checked}}); close(); renderKakao(); };
+      $('#kkSave', bg).onclick = async () => { await api('/api/kakao/settings', {method: 'POST', body: {room: $('#kkRoom', bg).value, enabled: $('#kkOn', bg).checked, model: $('#kkModel', bg).value}}); close(); renderKakao(); };
     });
   };
   state.kakaoTimer = setInterval(() => { if (state.view === 'kakao' && !$('.modal-bg')) renderKakao(); else clearInterval(state.kakaoTimer); }, 60000);

@@ -247,6 +247,9 @@ def extract_import_doc(blocks: list) -> dict:
 
 
 # ---------------------------------------------------------------- 카톡 발주방 화면 읽기
+# 화면 글자 옮기기·발주 고르기는 쉬운 일이라 기본은 Sonnet (Opus 의 절반 값)
+KAKAO_MODEL = os.getenv("TEAMHUB_KAKAO_MODEL", "claude-sonnet-5-5")
+KAKAO_MODELS = {"claude-sonnet-5-5": "Sonnet (추천)", "claude-opus-5-5": "Opus (가장 정확·2배 값)", "claude-haiku-5-5": "Haiku (아주 쌈·덜 정확)"}
 KAKAO_SYSTEM = """당신은 향료·화학 원료 회사(이알씨)의 업무 비서입니다. PC 카카오톡 단체방 화면 캡처를 받습니다.
 화면에 보이는 메시지를 위에서 아래 순서로 모두 읽어 JSON 으로 답합니다.
 - messages: 화면에 보이는 말풍선 하나하나 (잘려서 일부만 보이는 맨 위·맨 아래 말풍선은 뺍니다)
@@ -281,7 +284,7 @@ KAKAO_SCHEMA = {
 }
 
 
-def extract_kakao(png: bytes, room: str, today: str) -> list:
+def extract_kakao(png: bytes, room: str, today: str, model: str = "") -> list:
     """카톡방 화면 캡처(PNG) → 메시지 목록."""
     global _client
     import base64
@@ -289,7 +292,7 @@ def extract_kakao(png: bytes, room: str, today: str) -> list:
     if _client is None:
         _client = anthropic.Anthropic(api_key=API_KEY, timeout=300.0)
     response = _client.beta.messages.create(
-        model=MODEL,
+        model=model or KAKAO_MODEL,
         max_tokens=6000,
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",

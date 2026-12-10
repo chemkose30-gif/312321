@@ -9280,8 +9280,9 @@ def _kakao_table(c):
 
 
 def _kakao_cfg(c) -> dict:
+    model = get_setting(c, "kakao_model", "") or ai_mail.KAKAO_MODEL
     return {"room": get_setting(c, "kakao_room", "켐코스"), "enabled": get_setting(c, "kakao_on", "1") == "1",
-            "ai": get_setting(c, "kakao_ai", "1") == "1"}
+            "ai": get_setting(c, "kakao_ai", "1") == "1", "model": model if model in ai_mail.KAKAO_MODELS else ai_mail.KAKAO_MODEL}
 
 
 def _kakao_read(png: bytes, room: str):
@@ -9289,7 +9290,9 @@ def _kakao_read(png: bytes, room: str):
     if not KAKAO_LOCK.acquire(blocking=False):
         return
     try:
-        msgs = ai_mail.extract_kakao(png, room, date.today().isoformat())
+        with db() as c:
+            model = _kakao_cfg(c)["model"]
+        msgs = ai_mail.extract_kakao(png, room, date.today().isoformat(), model)
         new_orders = []
         with db() as c:
             _kakao_table(c)
@@ -9318,6 +9321,30 @@ def _kakao_read(png: bytes, room: str):
             set_setting(c, "kakao_error", f"{now()} {str(e)[:300]}")
     finally:
         KAKAO_LOCK.release()
+
+
+KAKAO_QUIET = 90        # 화면이 이만큼(초) 그대로면 읽음 — 메시지가 몰려 오면 한 번에
+KAKAO_MAXWAIT = 300     # 계속 바뀌어도 이만큼(초) 지나면 읽음
+_kakao_pending = {"first": 0.0}
+
+
+def _kakao_schedule(h: str, room: str):
+    """새 화면이 올 때마다: 잠시 기다렸다가 그사이 더 바뀌지 않았으면(또는 너무 오래 밀렸으면) 그때 AI 로 읽음."""
+    now_t = time.time()
+    if not _kakao_pending["first"]:
+        _kakao_pending["first"] = now_t
+
+    def later():
+        time.sleep(KAKAO_QUIET)
+        with db() as c:
+            latest = get_setting(c, "kakao_hash", "")
+        first = _kakao_pending["first"]
+        if latest != h and not (first and time.time() - first >= KAKAO_MAXWAIT):
+            return                       # 더 새 화면이 왔음 → 그 화면 차례에 읽음
+        _kakao_pending["first"] = 0.0
+        _kakao_read(KAKAO_PNG.read_bytes(), room)
+
+    threading.Thread(target=later, daemon=True).start()
 
 
 @app.get("/api/kakao/config")
@@ -9359,7 +9386,7 @@ async def kakao_snap(file: Optional[UploadFile] = File(None), status: str = Form
         set_setting(c, "kakao_snap_at", now())
     KAKAO_PNG.write_bytes(png)
     if not same and cfg["enabled"] and cfg["ai"] and ai_mail.enabled():
-        threading.Thread(target=_kakao_read, args=(png, cfg["room"]), daemon=True).start()
+        _kakao_schedule(h, cfg["room"])
     return {"ok": True, "same": same}
 
 
@@ -9381,6 +9408,7 @@ def kakao_list(show: str = "orders", user: dict = Depends(current_user)):
         return {**_kakao_cfg(c), "snap_at": get_setting(c, "kakao_snap_at", ""), "seen_at": get_setting(c, "kakao_seen_at", ""),
                 "pc_status": get_setting(c, "kakao_pc_status", ""), "read_at": get_setting(c, "kakao_read_at", ""),
                 "error": get_setting(c, "kakao_error", ""), "ai_ready": ai_mail.enabled(), "rows": rows,
+                "models": ai_mail.KAKAO_MODELS,
                 "has_snap": KAKAO_PNG.exists()}
 
 
@@ -9389,6 +9417,8 @@ def kakao_settings(body: dict, _: dict = Depends(admin_user)):
     with db() as c:
         if "room" in body:
             set_setting(c, "kakao_room", str(body["room"]).strip()[:60] or "켐코스")
+        if body.get("model") in ai_mail.KAKAO_MODELS:
+            set_setting(c, "kakao_model", body["model"])
         for k in ("enabled", "ai"):
             if k in body:
                 set_setting(c, "kakao_on" if k == "enabled" else "kakao_ai", "1" if body[k] else "0")
