@@ -9763,6 +9763,36 @@ def label_settings(body: dict, _: dict = Depends(current_user)):
     return {"ok": True}
 
 
+@app.post("/api/label-xlsx")
+def label_xlsx(body: dict, _: dict = Depends(current_user)):
+    """폼텍 디자인프로 '데이터 병합'용 엑셀: 라벨 한 장 = 한 줄 (장수만큼 줄 반복)."""
+    import io
+    import openpyxl
+    from openpyxl.styles import Font
+    cols = ["제품명", "CAS", "중량", "Lot", "제조일", "유통기한", "원산지", "보관방법", "거래처", "회사명", "주소", "전화"]
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "라벨"
+    ws.append(cols)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    with db() as c:
+        co = {k: get_setting(c, "company_" + k) for k in COMPANY_KEYS}
+    for r in (body.get("rows") or [])[:200]:
+        line = [str(r.get(k) or "") for k in ("pname", "cas", "net", "lot_no", "mfg", "exp", "origin")]
+        line += [str(body.get("storage") or ""), str(body.get("customer") or ""), co.get("company_name", ""), co.get("address", ""), co.get("phone", "")]
+        n = max(0, min(int(r.get("copies") or 1), 500)) if body.get("repeat", True) else 1
+        for _ in range(n):
+            ws.append(line)
+    for i, w in enumerate([34, 14, 10, 14, 12, 12, 10, 40, 16, 16, 40, 16], 1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
+    buf = io.BytesIO()
+    wb.save(buf)
+    name = f"라벨데이터_{date.today().isoformat()}.xlsx"
+    return Response(content=buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name)})
+
+
 @app.get("/api/coa-template")
 def coa_template(name: str = "", lot: str = "", _: dict = Depends(current_user)):
     with db() as c:

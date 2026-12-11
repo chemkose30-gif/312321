@@ -1608,6 +1608,7 @@ async function openOrderDocs(mid) {
       <button class="btn" id="odSt">📄 거래명세서</button>
       <button class="btn" id="odCustoms">🛃 필증·확인증</button>
       <button class="btn" id="odCoa">🧪 시험성적서(COA)</button>
+      <button class="btn" id="odXlsx" title="폼텍 디자인프로에서 기존 라벨 양식에 '데이터 병합'으로 불러올 엑셀">📥 폼텍용 엑셀</button>
       <button class="btn primary" id="odLabel">🏷 라벨 인쇄</button>
     </div>`, (bg, close) => {
     bg.firstElementChild.classList.add('wide');
@@ -1679,6 +1680,16 @@ async function openOrderDocs(mid) {
       btn.disabled = false; btn.textContent = '🛃 필증·확인증';
     };
     $('#odCoa', bg).onclick = () => openCoaEditor(blocks(), d.company, $('#odCust', bg).value.trim());
+    $('#odXlsx', bg).onclick = async () => {
+      const b = blocks().filter(x => x.copies > 0);
+      if (!b.length) { toast('라벨 장수를 넣어 주세요.'); return; }
+      const res = await fetch('/api/label-xlsx', {method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token},
+        body: JSON.stringify({rows: b.map(x => ({pname: x.pname, cas: x.cas, net: x.net, lot_no: x.lot_no, mfg: x.mfg, exp: x.exp, origin: x.origin, copies: x.copies})),
+          storage: $('#lbStore', bg).value.trim(), customer: $('#odCust', bg).value.trim()})});
+      if (!res.ok) { toast('엑셀을 만들지 못했습니다.'); return; }
+      const a = document.createElement('a'); a.href = URL.createObjectURL(await res.blob()); a.download = `라벨데이터_${todayStr()}.xlsx`; a.click();
+      toast('폼텍 디자인프로 → 기존 라벨 열기 → 데이터 병합(엑셀 불러오기) 로 넣으세요.');
+    };
     $('#odLabel', bg).onclick = async () => {
       const lo = layout(), b = blocks().filter(x => x.copies > 0), storage = $('#lbStore', bg).value.trim();
       if (!b.length) { toast('라벨 장수를 넣어 주세요.'); return; }
