@@ -3833,6 +3833,23 @@ async function openCostMake(after, prefill, settleId) {
     }, 300); };
     f.addEventListener('input', calc); f.addEventListener('change', calc);
     tb.addEventListener('click', e => { if (e.target.closest('[data-x]')) { e.target.closest('tr').remove(); if (!$('tr', tb)) tb.insertAdjacentHTML('beforeend', itemRow()); calc(); } });
+    // 💸 통관서류 폴더 이름에 적힌 송금일·환율 ('… 26.11.30 하나B 833.48') — 송금 칸이 비었거나 전에 자동으로 채운 것일 때만
+    let remitAuto = false, remitTimer;
+    const remitLook = () => { clearTimeout(remitTimer); remitTimer = setTimeout(async () => {
+      if ((f.remit_date.value || f.remit_rate.value) && !remitAuto) return;
+      if (!f.supplier.value.trim() && !f.customs_date.value) return;
+      const items = $$('[name=item]', tb).map(i => i.value.trim()).filter(Boolean).join('|');
+      const r = await api(`/api/costs/remit?supplier=${encodeURIComponent(f.supplier.value)}&customs_date=${f.customs_date.value}&currency=${f.currency.value}&items=${encodeURIComponent(items)}`).catch(() => ({}));
+      if (!r.remit_date) return;
+      f.remit_date.value = r.remit_date; f.remit_rate.value = r.remit_rate; remitAuto = true;
+      $('#cmRemit', bg)?.remove();
+      $('#cmPdfNote', bg).insertAdjacentHTML('beforeend', `<span id="cmRemit"><br>💸 송금 폴더 이름에서: <b>${esc(r.remit_date)} ${esc(r.bank)} ${r.rate_raw}</b>${f.currency.value === 'JPY' ? ' (100엔 기준 → 1엔 ' + r.remit_rate + ')' : ''} <small class="muted">${esc(r.supplier)} / ${esc(r.folder)}${r.item_hit ? '' : ' — 품목 이름은 안 맞음, 확인'}</small></span>`);
+      calc();
+    }, 500); };
+    ['supplier', 'customs_date', 'currency'].forEach(k => f[k].addEventListener('change', remitLook));
+    tb.addEventListener('change', e => { if (e.target.name === 'item') remitLook(); });
+    ['remit_date', 'remit_rate'].forEach(k => f[k].addEventListener('input', () => { remitAuto = false; }));
+    setTimeout(remitLook, 800);
     $('#cmAdd', bg).onclick = () => tb.insertAdjacentHTML('beforeend', itemRow());
     $('#cmFeeAdd', bg).onclick = () => $('#cmFees', bg).insertAdjacentHTML('beforeend', feeRows(['']));
     f.company.onchange = async () => { def = await api(`/api/costs/defaults?company=${encodeURIComponent(f.company.value)}`); $('#cmFees', bg).innerHTML = feeRows(def.fees); calc(); };
@@ -3873,6 +3890,7 @@ async function openCostMake(after, prefill, settleId) {
           else { $('#cmFees', bg).insertAdjacentHTML('beforeend', feeRows([fe.name])); $('[name=famt]', $$('#cmFees .row', bg).pop()).value = fe.amount; }
         }
         note.innerHTML = `✅ 읽었습니다${d.bl_no ? ` (B/L ${esc(d.bl_no)})` : ''} — <b>숫자를 한 번 확인하세요.</b>${d.notes ? ' ' + esc(d.notes) : ''}${!d.remit_rate ? ' <span class="down">송금 환율이 서류에 없어 신고 환율을 넣었습니다.</span>' : ''}`;
+      if (!d.remit_rate) { remitAuto = true; remitLook(); }   // 송금 폴더 이름에 적힌 게 있으면 그걸로
       calc();
     };
     $('#cmPdf', bg).onchange = async e => {

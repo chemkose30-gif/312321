@@ -4290,9 +4290,102 @@ def _settle_extract(sid: int) -> dict:
     return r
 
 
+# ---- 💸 송금 정보: 통관서류 폴더의 건별 폴더 이름 '261130 (2-Pendadecanone 5kg, 서울 1공) 26.11.30 하나B 833.48'
+#      → 송금일 26.11.30 · 은행 하나B · 환율 833.48 (엔화는 100엔 기준 → 원가계산서엔 1엔 기준으로)
+_REMIT_RE = re.compile(r"(?<!\d)(\d{2})\.(\d{1,2})\.(\d{1,2})\s*([가-힣A-Za-z]{1,8})?\s*([\d,]+(?:\.\d+)?)(?![\d.])")
+
+
+def remit_parse(folder: str) -> list:
+    """폴더 이름 → [{date, bank, rate}] (송금이 두 번이면 둘 다)."""
+    out = []
+    tail = re.sub(r"\([^)]*\)", " ", folder)          # 괄호 안 품목·수량은 빼고
+    for m in _REMIT_RE.finditer(tail):
+        try:
+            d = date(2000 + int(m[1]), int(m[2]), int(m[3]))
+            rate = float(m[5].replace(",", ""))
+        except ValueError:
+            continue
+        if rate < 1:
+            continue
+        out.append({"date": d.isoformat(), "bank": (m[4] or "").strip(), "rate": rate})
+    return out
+
+
+def remit_folders(c) -> list:
+    """올라온 통관서류 위치(공급사/건 폴더/파일)에서 송금 정보가 적힌 건 폴더들."""
+    seen, out = set(), []
+    for (fn,) in c.execute("SELECT filename FROM imp_docs"):
+        parts = str(fn).replace("\\", "/").split("/")
+        for i in range(len(parts) - 1):          # 파일 이름 말고 폴더들
+            key = "/".join(parts[:i + 1])
+            if key in seen:
+                continue
+            seen.add(key)
+            rs = remit_parse(parts[i])
+            if rs:
+                sup = next((p for p in parts[:i] if not re.match(r"^\d{4}$|^\d{1,2}월$", p)), parts[0] if i else "")
+                inner = re.search(r"\(([^)]*)\)", parts[i])
+                out.append({"path": key, "folder": parts[i], "supplier": sup, "items": inner[1] if inner else "", "remits": rs})
+    return out
+
+
+def remit_find(c, supplier: str, customs_date: str, items: list, currency: str = "") -> Optional[dict]:
+    """원가계산서(공급사·통관일·품목) → 그 건의 송금 정보. 품목 이름이 폴더 괄호 안에 있으면 더 확실."""
+    try:
+        cd = datetime.strptime(customs_date, "%Y-%m-%d") if customs_date else None
+    except ValueError:
+        cd = None
+    best = None
+    words = [re.sub(r"[^a-z0-9가-힣]", "", (i or "").lower()) for i in items]
+    for f in remit_folders(c):
+        if supplier and not (_sup_same(supplier, f["supplier"]) or _sup_same(supplier, f["folder"])):
+            continue
+        r = f["remits"][-1]
+        rd = datetime.strptime(r["date"], "%Y-%m-%d")
+        if cd and not (-200 <= (cd - rd).days <= 120):     # 송금은 보통 통관 전(선송금)이나 조금 뒤(후송금)
+            continue
+        inside = re.sub(r"[^a-z0-9가-힣]", "", f["items"].lower())
+        segs = [re.sub(r"[^a-z0-9가-힣]", "", x.lower()) for x in re.split(r"[,+]", f["items"])]
+
+        def has(w):   # 폴더에 적은 품목 이름에 오타가 있어도 (Pendadecanone ≈ Pentadecanone)
+            import difflib
+            return w in inside or any(len(g) >= 4 and (g in w or difflib.SequenceMatcher(None, w, g[:len(w) + 4]).ratio() >= 0.8) for g in segs)
+        hit = sum(1 for w in words if len(w) >= 4 and has(w))
+        score = hit * 10 - (abs((cd - rd).days) / 30 if cd else 0)
+        if not supplier and not hit:
+            continue
+        if not best or score > best[0]:
+            best = (score, f, hit)
+    if not best:
+        return None
+    f, r = best[1], best[1]["remits"][-1]
+    cur = (currency or "").upper()
+    rate = round(r["rate"] / 100, 4) if cur == "JPY" else r["rate"]   # 엔화만 100엔 기준 → 1엔 기준 (달러·유로·프랑은 그대로)
+    return {"remit_date": r["date"], "remit_rate": rate, "rate_raw": r["rate"], "bank": r["bank"], "folder": f["folder"],
+            "supplier": f["supplier"], "item_hit": best[2], "all": f["remits"]}
+
+
+@app.get("/api/costs/remit")
+def costs_remit(supplier: str = "", customs_date: str = "", items: str = "", currency: str = "", user: dict = Depends(current_user)):
+    """원가계산서 창: 통관서류 폴더 이름에 적힌 송금일·환율 찾기."""
+    with db() as c:
+        if not can_see_cost(c, user):
+            raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
+        r = remit_find(c, supplier, customs_date, [x for x in items.split("|") if x.strip()], currency)
+    return r or {}
+
+
 def settle_body(r: dict) -> "CostIn":
     """AI 결과 → 원가계산서 입력 (송금일·환율이 없으면 통관일·신고환율로 — '확인 필요')."""
     imp = (r.get("importer") or "").replace(" ", "")
+    if r.get("supplier") and r.get("customs_date"):   # 통관서류 폴더 이름에 적힌 송금일·환율이 있으면 그것
+        try:
+            with db() as c:
+                rm = remit_find(c, r["supplier"], r["customs_date"], [i.get("item") or "" for i in r.get("items") or []], r.get("currency") or "")
+            if rm:
+                r = {**r, "remit_date": rm["remit_date"], "remit_rate": rm["remit_rate"]}
+        except Exception:
+            pass
     return CostIn(company="켐코스" if "켐코스" in imp else "이알씨", supplier=r.get("supplier") or "?",
                   mode=r.get("mode") if r.get("mode") in ("Sea", "Air", "Courier") else "Sea", invoice=r.get("invoice") or "",
                   currency=r.get("currency") or "USD", remit_date=r.get("remit_date") or r.get("customs_date") or "",
