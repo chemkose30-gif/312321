@@ -9443,6 +9443,7 @@ def _kakao_read(png: bytes, room: str):
                 if cur.rowcount and m.get("is_order"):
                     new_orders.append((m.get("sender") or "", text))
             set_setting(c, "kakao_read_at", now())
+            set_setting(c, "kakao_read_hash", hashlib.sha1(png).hexdigest())   # 이 화면은 읽었음
             n_order = sum(1 for m in msgs if m.get("is_order"))
             set_setting(c, "kakao_read_info", f"메시지 {len(msgs)}개 읽음 · 그중 발주 {n_order}개 · 새 발주 {len(new_orders)}개 ({model.replace('claude-', '')})")
             set_setting(c, "kakao_error", "")
@@ -9466,6 +9467,7 @@ _kakao_pending = {"first": 0.0}
 def _kakao_schedule(h: str, room: str):
     """새 화면이 올 때마다: 잠시 기다렸다가 그사이 더 바뀌지 않았으면(또는 너무 오래 밀렸으면) 그때 AI 로 읽음."""
     now_t = time.time()
+    _kakao_pending["h"] = h
     if not _kakao_pending["first"]:
         _kakao_pending["first"] = now_t
 
@@ -9477,6 +9479,7 @@ def _kakao_schedule(h: str, room: str):
         if latest != h and not (first and time.time() - first >= KAKAO_MAXWAIT):
             return                       # 더 새 화면이 왔음 → 그 화면 차례에 읽음
         _kakao_pending["first"] = 0.0
+        _kakao_pending["h"] = ""
         _kakao_read(KAKAO_PNG.read_bytes(), room)
 
     threading.Thread(target=later, daemon=True).start()
@@ -9520,7 +9523,10 @@ async def kakao_snap(file: Optional[UploadFile] = File(None), status: str = Form
         set_setting(c, "kakao_hash", h)
         set_setting(c, "kakao_snap_at", now())
     KAKAO_PNG.write_bytes(png)
-    if not same and cfg["enabled"] and cfg["ai"] and ai_mail.enabled():
+    with db() as c:
+        unread = get_setting(c, "kakao_read_hash", "") != h
+    # 새 화면이거나, 같은 화면인데 아직 못 읽었으면(서버를 다시 켜서 기다리던 읽기가 사라진 경우 등) 읽기 예약
+    if (not same or (unread and _kakao_pending.get("h") != h)) and cfg["enabled"] and cfg["ai"] and ai_mail.enabled():
         _kakao_schedule(h, cfg["room"])
     return {"ok": True, "same": same}
 
