@@ -5244,6 +5244,20 @@ def impdoc_retry(user: dict = Depends(admin_user)):
     return {"ok": True, "count": n}
 
 
+@app.get("/api/import-ledger/docs/{did}/file")
+def impdoc_file(did: int, _: dict = Depends(current_user)):
+    """통관서류 파일 하나 보기 (서류·라벨에서 폴더 안 필증·COA 그림 확인용)."""
+    import mimetypes
+    with db() as c:
+        r = c.execute("SELECT filename FROM imp_docs WHERE id = ?", (did,)).fetchone()
+    f = IMP_DOC_DIR / str(did)
+    if not r or not f.exists():
+        raise HTTPException(404, "파일이 없습니다.")
+    nm = r["filename"].split("/")[-1]
+    return Response(content=f.read_bytes(), media_type=mimetypes.guess_type(nm)[0] or "application/octet-stream",
+                    headers={"Content-Disposition": "inline; filename*=UTF-8''" + urllib.parse.quote(nm)})
+
+
 @app.delete("/api/import-ledger/docs/{did}")
 def impdoc_delete(did: int, user: dict = Depends(admin_user)):
     with db() as c:
@@ -9727,6 +9741,65 @@ def _num_qty(s: str):
     return (float(m.group(1)), m.group(2)) if m else (None, "")
 
 
+_CASE_DIR = re.compile(r"^\d{6}\b")
+
+
+def case_folders(c) -> list:
+    """통관서류 폴더의 건 폴더들 ('Tianke/260306 (Decanoic acid (Capric acid) 360kg 180식 180향) 26.02.03 하나B/…').
+    건 폴더 = 이름이 YYMMDD 로 시작하는 폴더. 그 아래(하위 폴더 포함) 파일을 모음."""
+    cases = {}
+    for r in c.execute("SELECT id, filename FROM imp_docs"):
+        parts = str(r["filename"]).replace("\\", "/").split("/")
+        idx = next((i for i in range(len(parts) - 1) if _CASE_DIR.match(parts[i])), None)
+        if idx is None:
+            continue
+        key = "/".join(parts[:idx + 1])
+        cs = cases.get(key)
+        if not cs:
+            folder = parts[idx]
+            inner = re.search(r"\((.*)\)", folder)                      # 바깥 괄호 (안에 괄호가 또 있을 수 있음)
+            d = folder[:6]
+            cs = cases[key] = {"path": key, "folder": folder, "supplier": parts[idx - 1] if idx else "",
+                               "date": f"20{d[:2]}-{d[2:4]}-{d[4:6]}", "items": inner[1] if inner else folder[7:], "files": []}
+        cs["files"].append({"id": r["id"], "name": "/".join(parts[idx + 1:]), "kind": _case_file_kind("/".join(parts[idx + 1:]))})
+    return list(cases.values())
+
+
+def _case_file_kind(name: str) -> str:
+    n = name.replace(" ", "").split("/")[-1]
+    low = n.lower()
+    if "필증" in n:
+        return "decl"
+    if "확인증" in n:
+        return "conf"
+    if "coa" in low or "성적서" in n:
+        return "coa"
+    if "msds" in low or "sds" in low:
+        return "msds"
+    if "입고사진" in name or "사진" in n:
+        return "photo"
+    return "other"
+
+
+def _case_score(name: str, cs: dict, lots: list) -> float:
+    """주문 품목 ↔ 건 폴더: 괄호 안 품목 이름이 비슷한 정도 + 로트 통관일과 폴더 날짜가 가까우면 조금 더."""
+    segs = [re.sub(r"\b\d+(?:\.\d+)?\s*(kg|g|l|ml|드럼|통|ea)\b.*$", "", x, flags=re.I).strip()
+            for x in re.split(r"[,+]", cs["items"])]
+    best = max((_name_sim(name, x) for x in segs if x), default=0.0)
+    if best < 0.55:
+        return 0.0
+    for l in lots[:4]:
+        try:
+            dd = abs((datetime.strptime(l["customs_date"], "%Y-%m-%d") - datetime.strptime(cs["date"], "%Y-%m-%d")).days)
+        except (TypeError, ValueError):
+            continue
+        if dd <= 30:
+            return best + 0.3 - dd / 100
+    return best
+
+
+
+
 def _prepare_order(c, order: dict, text: str) -> dict:
     indexing = False
     if DOC_INDEX_LOCK.acquire(blocking=False):
@@ -9762,6 +9835,7 @@ def _prepare_order(c, order: dict, text: str) -> dict:
         r = c.execute("SELECT code FROM ecount_customers WHERE name = ?", (cust,)).fetchone()
         customer["cust_cd"] = r[0] if r else ""
 
+    cases = case_folders(c)
     lots_all = [dict(r) for r in c.execute("SELECT id, item, cas, fema, kind, lot_no, bat_no, packing, origin, mfg_date, expiry,"
                                            " customs_date, stock_qty, location FROM inv_lots")]
     out_items = []
@@ -9857,8 +9931,13 @@ def _prepare_order(c, order: dict, text: str) -> dict:
                     conf.append({"src": d["src"], "sid": d["sid"], "page": x["page"], "no": "", "name": x["name"], "use": "",
                                  "filename": d["filename"], "dated": d["dated"], "score": round(s, 2)})
         conf.sort(key=lambda x: -x["score"])
+        # 통관서류 건 폴더 (폴더 이름 괄호에 품목이 적혀 있음) — 그 안에 이미 만들어 둔 필증·확인증·COA 그림이 있으면 그대로 씀
+        cf = [(round(_case_score(name, cs, lots), 2), cs) for cs in cases]
+        cf.sort(key=lambda x: (x[0], x[1]["date"]), reverse=True)        # 점수 → 최근 건 순
+        top = cf[0][0] if cf else 0
+        cf = [dict(cs, score=sc) for sc, cs in cf if sc >= 0.55 and sc >= top - 0.25][:5]   # 1등보다 한참 낮은 비슷한 이름(Lauric↔Capric)은 뺌
         out_items.append({"name": name, "qty": it.get("qty"), "unit": it.get("unit") or "kg", "use": use, "cas": cas,
-                          "lots": lots, "prev": prev, "prod": prod, "decl": decl, "conf": conf[:6]})
+                          "lots": lots, "prev": prev, "prod": prod, "decl": decl, "conf": conf[:6], "cases": cf})
     company = {k: get_setting(c, "company_" + k) for k in COMPANY_KEYS}
     n_docs = {k: sum(1 for d in docs if d["kind"] == k) for k in ("decl", "conf")}
     return {"customer": customer, "items": out_items, "company": company, "due": order.get("due") or "",
@@ -10006,24 +10085,54 @@ def _customs_images(picks: list, gap: bool = True, dpi: int = 150) -> list:
 
 @app.post("/api/customs-pack")
 async def customs_pack(body: dict, _: dict = Depends(current_user)):
+    """필증·확인증 받기: picks = PDF 에서 값 가려 그림으로, files = 통관서류 건 폴더에 이미 있는 파일(imp_docs id) 그대로."""
     import io
+    import mimetypes
     import zipfile
     picks = (body.get("picks") or [])[:30]
-    if not picks:
+    ids = [int(x) for x in (body.get("files") or []) if str(x).isdigit()][:60]
+    if not picks and not ids:
         raise HTTPException(400, "고른 서류가 없습니다.")
-    out = await asyncio.to_thread(_customs_images, picks, body.get("gap", True) is not False)
+    out = [(nm + ".jpg", b) for nm, b in (await asyncio.to_thread(_customs_images, picks, body.get("gap", True) is not False) if picks else [])]
+    out += _imp_doc_files(ids)
     if not out:
         raise HTTPException(404, "서류 파일을 찾지 못했습니다.")
     if len(out) == 1:
-        name, media, data = out[0][0] + ".jpg", "image/jpeg", out[0][1]
+        name, data = out[0]
+        media = mimetypes.guess_type(name)[0] or "application/octet-stream"
     else:
-        buf = io.BytesIO()
+        buf, used = io.BytesIO(), set()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
             for nm, b in out:
-                z.writestr(nm + ".jpg", b)
+                base, k = nm, 2
+                while nm in used:                       # 다른 품목 폴더에 같은 이름 (COA.jpg 등)
+                    stem, dot, ext = base.rpartition(".")
+                    nm, k = f"{stem}_{k}.{ext}" if dot else f"{base}_{k}", k + 1
+                used.add(nm)
+                z.writestr(nm, b)
         name, media, data = (pdf_mask_zipname(body.get("title")) or "수입서류") + ".zip", "application/zip", buf.getvalue()
     return Response(content=data, media_type=media, headers={
         "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name), "X-Files": str(len(out))})
+
+
+def _imp_doc_files(ids: list) -> list:
+    """imp_docs 파일 그대로 [(파일 이름, 내용)] — 이름 앞에 품목 폴더 이름의 괄호 속 품목을 붙여 어느 건 것인지 알게."""
+    if not ids:
+        return []
+    with db() as c:
+        rows = {r["id"]: r["filename"] for r in c.execute(f"SELECT id, filename FROM imp_docs WHERE id IN ({','.join('?' * len(ids))})", ids)}
+    out = []
+    for i in ids:
+        f = IMP_DOC_DIR / str(i)
+        if i not in rows or not f.exists():
+            continue
+        parts = rows[i].replace("\\", "/").split("/")
+        case = next((x for x in parts[:-1] if _CASE_DIR.match(x)), "")
+        m = re.search(r"\((.*)\)", case)
+        first = re.split(r"[,+]|\s\d+(?:\.\d+)?\s*(?:kg|g|l|ml)\b", m[1] if m else case[7:], flags=re.I)[0]
+        tag = re.sub(r"[\\/:*?\"<>|]", "", first)[:40].strip()
+        out.append(((tag + "_" if tag else "") + parts[-1], f.read_bytes()))
+    return out
 
 
 def pdf_mask_zipname(t) -> str:

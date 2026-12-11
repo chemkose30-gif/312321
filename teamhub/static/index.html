@@ -1585,8 +1585,21 @@ async function openOrderDocs(mid) {
         <div><label>🛃 수입신고필증 ${it.decl.length ? '' : '<small class="muted">— 못 찾음</small>'}</label><select data-f="decl">${it.decl.map(x => `<option value='${esc(docVal(x))}'>${esc(docTxt(x))}</option>`).join('')}<option value="">넣지 않음</option></select></div>
         <div><label>🛃 수입신고확인증 ${it.conf.length ? '' : '<small class="muted">— 못 찾음</small>'}</label><select data-f="conf">${it.conf.map(x => `<option value='${esc(docVal(x))}'>${esc(docTxt(x))}</option>`).join('')}<option value="">넣지 않음</option></select></div>
       </div>
+      <div><label>📁 통관서류 폴더 ${it.cases.length ? '<small class="muted">(폴더 이름 괄호 속 품목으로 찾음 — 안에 있는 필증·확인증·COA 를 그대로 보냄)</small>' : '<small class="muted">— 이름이 맞는 폴더 없음</small>'}</label>
+        <select data-f="case">${it.cases.map((x, j) => `<option value="${j}">${esc(x.supplier)} / ${esc(x.folder)}</option>`).join('')}<option value="-1">쓰지 않음</option></select>
+        <div data-f="cfiles" style="font-size:12.5px;margin-top:4px;display:flex;flex-wrap:wrap;gap:4px 14px"></div></div>
       <div data-f="ldocs" class="muted" style="font-size:12px;margin-top:6px"></div>
     </div>`;
+  };
+  const CF_ICON = {decl: '🛃', conf: '🛃', coa: '🧪', msds: '⚠', photo: '📷', other: '📎'};
+  // 폴더 안 파일 중 기본으로 고를 것: 필증(식/향 중 주문 용도에 맞는 것) · 확인증 · COA
+  const cfDefault = (f, use) => {
+    if (f.kind === 'conf' || f.kind === 'coa') return true;
+    if (f.kind !== 'decl') return false;
+    const n = f.name.replace(/\s/g, '');
+    const tag = n.includes('(식)') || n.includes('식)') ? '식' : n.includes('(향)') || n.includes('향)') ? '향' : '';
+    if (!use || !tag) return true;
+    return use.includes(tag) || (use === '향장' && tag === '향');
   };
   const c = d.customer;
   openModal(`<h2>📄 서류·라벨 <small class="muted">${esc(d.msg.sender)} · ${esc(d.msg.sent_at)}</small></h2>
@@ -1626,8 +1639,25 @@ async function openOrderDocs(mid) {
       return {it, lot, el, pname: f('pname').value.trim(), cas: f('cas').value.trim(), lot_no: f('lot_no').value.trim(), origin: f('origin').value.trim(),
         mfg: f('mfg').value.trim(), exp: f('exp').value.trim(), net: f('net').value.trim(), copies: Math.max(0, parseInt(f('copies').value) || 0),
         price: _num(f('price').value), sname: f('sname').value.trim(), spec: f('spec').value.trim(), unit: f('unit').value.trim(),
-        decl: f('decl').value ? JSON.parse(f('decl').value) : null, conf: f('conf').value ? JSON.parse(f('conf').value) : null};
+        decl: f('decl').value ? JSON.parse(f('decl').value) : null, conf: f('conf').value ? JSON.parse(f('conf').value) : null,
+        files: $$('[data-cf]:checked', el).map(x => +x.dataset.cf)};
     });
+    const showCase = (el, first) => {
+      const it = d.items[+el.dataset.i], ci = +$('[data-f="case"]', el).value, cs = ci >= 0 ? it.cases[ci] : null, box = $('[data-f="cfiles"]', el);
+      box.innerHTML = cs ? cs.files.slice().sort((a, b) => a.name.localeCompare(b.name)).map(f => `<label style="display:flex;gap:4px;align-items:center;font-weight:400;margin:0">
+        <input type="checkbox" style="width:auto" data-cf="${f.id}" ${cfDefault(f, it.use) ? 'checked' : ''}>${CF_ICON[f.kind] || '📎'} ${esc(f.name)}
+        <a href="#" data-cfo="${f.id}" title="열어 보기" style="text-decoration:none">🔍</a></label>`).join('') : '';
+      $$('[data-cfo]', box).forEach(a => a.onclick = async e => {
+        e.preventDefault();
+        const res = await fetch(`/api/import-ledger/docs/${a.dataset.cfo}/file`, {headers: {Authorization: 'Bearer ' + state.token}});
+        if (res.ok) window.open(URL.createObjectURL(await res.blob()), '_blank'); else toast('파일을 못 열었습니다.');
+      });
+      // 폴더에 이미 만든 필증·확인증 그림이 있으면 PDF 에서 새로 만드는 건 기본으로 빼 둠 (겹치지 않게)
+      if (first && cs) {
+        if (cs.files.some(f => f.kind === 'decl')) $('[data-f="decl"]', el).value = '';
+        if (cs.files.some(f => f.kind === 'conf')) $('[data-f="conf"]', el).value = '';
+      }
+    };
     const showLotDocs = el => {
       const it = d.items[+el.dataset.i], li = +$('[data-f="lot"]', el).value, lot = li >= 0 ? it.lots[li] : null;
       $('[data-f="ldocs"]', el).innerHTML = lot && lot.docs.length ? '이 로트에 올린 서류: ' + lot.docs.map(x => x.filename
@@ -1640,6 +1670,8 @@ async function openOrderDocs(mid) {
     };
     $$('[data-i]', bg).forEach(el => {
       showLotDocs(el);
+      showCase(el, true);
+      $('[data-f="case"]', el).onchange = () => showCase(el, false);
       $('[data-f="lot"]', el).onchange = () => {
         const it = d.items[+el.dataset.i], li = +$('[data-f="lot"]', el).value, l = li >= 0 ? it.lots[li] : {};
         const set = (k, v) => { $(`[data-f="${k}"]`, el).value = v || ''; };
@@ -1673,17 +1705,17 @@ async function openOrderDocs(mid) {
       openQuoteForm(null, null, tpl, 'statement');
     };
     $('#odCustoms', bg).onclick = async () => {
-      const picks = [];
-      blocks().forEach(x => { if (x.decl) picks.push({...x.decl}); if (x.conf) picks.push({...x.conf}); });
-      if (!picks.length) { toast('넣을 필증·확인증이 없습니다 (못 찾았으면 수입서류에 PDF 를 먼저 올려 주세요).'); return; }
+      const picks = [], files = [];
+      blocks().forEach(x => { if (x.decl) picks.push({...x.decl}); if (x.conf) picks.push({...x.conf}); files.push(...x.files); });
+      if (!picks.length && !files.length) { toast('넣을 필증·확인증이 없습니다 (못 찾았으면 통관서류 폴더가 PC 에서 올라왔는지 확인해 주세요).'); return; }
       const btn = $('#odCustoms', bg); btn.disabled = true; btn.textContent = '만드는 중…';
       try {
         const res = await fetch('/api/customs-pack', {method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token},
-          body: JSON.stringify({picks, title: `${$('#odCust', bg).value.trim() || '납품'}_수입서류_${todayStr()}`})});
+          body: JSON.stringify({picks, files, title: `${$('#odCust', bg).value.trim() || '납품'}_수입서류_${todayStr()}`})});
         if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '만들지 못했습니다.');
         const cd = res.headers.get('Content-Disposition') || '', m = cd.match(/filename\*=UTF-8''([^;]+)/);
         const a = document.createElement('a'); a.href = URL.createObjectURL(await res.blob()); a.download = m ? decodeURIComponent(m[1]) : '수입서류.zip'; a.click();
-        toast(`값을 가린 그림 ${res.headers.get('X-Files') || ''}장을 받았습니다.`);
+        toast(`서류 ${res.headers.get('X-Files') || ''}개를 받았습니다.`);
       } catch (e) { toast(e.message); }
       btn.disabled = false; btn.textContent = '🛃 필증·확인증';
     };
