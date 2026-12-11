@@ -5093,6 +5093,8 @@ async def impdoc_upload_one(file: UploadFile = File(...), user: dict = Depends(u
         ok = impdoc_save(n, body, user["name"]) or ok
     if ok and ai_mail.enabled():
         threading.Thread(target=impdoc_read_run, daemon=True).start()
+    if ok:
+        threading.Thread(target=doc_index_bg, daemon=True).start()   # 서류·라벨에서 바로 찾게 필증·확인증 목록도
     return {"ok": True, "skipped": "" if ok else "이미 있음 또는 PDF·사진 아님"}
 
 
@@ -9523,8 +9525,25 @@ def _index_pdf(data: bytes) -> tuple:
         pdf.close()
 
 
-def _doc_index_update(c):
-    """새로 올라온 PDF(수입서류·로트 서류)를 읽어 필증/확인증이면 품목을 적어 둠 (한 번만)."""
+DOC_INDEX_LOCK = threading.Lock()
+
+
+def doc_index_bg():
+    if not DOC_INDEX_LOCK.acquire(blocking=False):
+        return
+    try:
+        with db() as c:
+            _doc_index_update(c)
+    except Exception:
+        pass
+    finally:
+        DOC_INDEX_LOCK.release()
+
+
+def _doc_index_update(c, budget: float = 0) -> bool:
+    """새로 올라온 PDF(수입서류·로트 서류)를 읽어 필증/확인증이면 품목을 적어 둠 (한 번만).
+    budget(초)이 있으면 그만큼만 하고 남았으면 False."""
+    t0 = time.time()
     _doc_index_table(c)
     done = {(r[0], r[1]) for r in c.execute("SELECT src, sid FROM doc_index")}
     todo = [("imp", r["id"], r["filename"], r["extract"]) for r in c.execute("SELECT id, filename, extract FROM imp_docs")]
@@ -9532,6 +9551,8 @@ def _doc_index_update(c):
     for src, sid, fname, ext in todo:
         if (src, sid) in done or not str(fname).lower().endswith(".pdf"):
             continue
+        if budget and time.time() - t0 > budget:
+            return False
         p = _doc_path(src, sid)
         kind, items, text = "", [], ""
         try:
@@ -9549,6 +9570,7 @@ def _doc_index_update(c):
             dated = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}" if m else ""
         c.execute("INSERT OR REPLACE INTO doc_index (src, sid, kind, filename, dated, items, text) VALUES (?, ?, ?, ?, ?, ?, ?)",
                   (src, sid, kind, str(fname).split("/")[-1], dated, json.dumps(items, ensure_ascii=False), text if kind else ""))
+    return True
 
 
 def _use_of(s: str) -> str:
@@ -9571,7 +9593,18 @@ def _num_qty(s: str):
 
 
 def _prepare_order(c, order: dict, text: str) -> dict:
-    _doc_index_update(c)
+    indexing = False
+    if DOC_INDEX_LOCK.acquire(blocking=False):
+        try:
+            done = _doc_index_update(c, budget=12)
+        finally:
+            DOC_INDEX_LOCK.release()
+        if not done:                     # 처음엔 PDF 가 많아서 — 나머지는 뒤에서 마저
+            c.commit()
+            threading.Thread(target=doc_index_bg, daemon=True).start()
+            indexing = True
+    else:
+        indexing = True
     docs = [dict(r) for r in c.execute("SELECT src, sid, kind, filename, dated, items, text FROM doc_index WHERE kind != ''")]
     for d in docs:
         d["items"] = json.loads(d["items"] or "[]")
@@ -9692,7 +9725,9 @@ def _prepare_order(c, order: dict, text: str) -> dict:
         out_items.append({"name": name, "qty": it.get("qty"), "unit": it.get("unit") or "kg", "use": use, "cas": cas,
                           "lots": lots, "prev": prev, "prod": prod, "decl": decl, "conf": conf[:6]})
     company = {k: get_setting(c, "company_" + k) for k in COMPANY_KEYS}
+    n_docs = {k: sum(1 for d in docs if d["kind"] == k) for k in ("decl", "conf")}
     return {"customer": customer, "items": out_items, "company": company, "due": order.get("due") or "",
+            "indexing": indexing, "n_decl": n_docs["decl"], "n_conf": n_docs["conf"],
             "note": order.get("note") or "", "address": order.get("address") or "",
             "storage": get_setting(c, "label_storage", "직사광선을 피하고 서늘하고 건조한 곳에 밀봉하여 보관"),
             "label_layout": get_setting(c, "label_layout", "")}

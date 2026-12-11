@@ -1588,6 +1588,7 @@ async function openOrderDocs(mid) {
         <input id="odCust" list="odCustList" value="${esc(c.name)}"><datalist id="odCustList">${(c.candidates || []).map(n => `<option value="${esc(n)}">`).join('')}</datalist></div>
       <div><label>납기</label><input id="odDue" value="${esc(d.due)}"></div>
     </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">🛃 통관서류 폴더에서 올라온 필증 ${d.n_decl}개 · 확인증 ${d.n_conf}개 중에서 찾았습니다.${d.indexing ? ' <b>아직 PDF 를 다 못 훑었습니다 — 1~2분 뒤 다시 열면 더 찾습니다.</b>' : ''}${!d.n_decl && !d.n_conf && !d.indexing ? ' (재고 → ⚙ 자동 업로드에서 <b>통관서류 폴더</b>를 넣어 두면 PC 가 올려 줍니다)' : ''}</div>
     <div id="odItems">${d.items.map(itemHtml).join('') || '<div class="muted" style="padding:14px 0">발주에서 품목을 못 읽었습니다.</div>'}</div>
     <details style="margin-top:6px"><summary style="cursor:pointer;font-weight:600">🏷 라벨 설정 <small class="muted">(라벨지 · 보관방법)</small></summary>
       <div class="grid2">
