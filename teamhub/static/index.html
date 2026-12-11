@@ -340,7 +340,15 @@ function openModal(html, onMount) {
   const bg = document.createElement('div');
   bg.className = 'modal-bg';
   bg.innerHTML = `<div class="modal">${html}</div>`;
-  bg.addEventListener('mousedown', e => { if (e.target === bg) bg.remove(); });
+  // 바깥(어두운 곳)을 눌렀다 뗐을 때만 닫음 — 칸 안에서 글자를 끌다가 바깥에서 놓아도 안 닫힘. 뭘 입력했으면 한 번 묻기
+  let downOut = false, edited = false;
+  bg.addEventListener('input', () => { edited = true; });
+  bg.addEventListener('mousedown', e => { downOut = e.target === bg; });
+  bg.addEventListener('click', e => {
+    if (e.target !== bg || !downOut) return;
+    if (edited && !confirm('입력한 내용이 저장되지 않았습니다. 창을 닫을까요?')) return;
+    bg.remove();
+  });
   $('#modalRoot').appendChild(bg);
   const close = () => bg.remove();
   $$('[data-close]', bg).forEach(b => b.onclick = close);
