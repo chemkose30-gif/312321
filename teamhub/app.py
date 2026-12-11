@@ -3932,7 +3932,7 @@ def cost_workbook(b: CostIn, r: dict):
     tpl = LEDGER_TPL_DIR / f"cost_{b.company}.xls"
     cur = b.currency.upper()
     if tpl.exists():
-        wb = xls_to_openpyxl(tpl.read_bytes())
+        wb = xls_to_openpyxl(tpl.read_bytes(), first_only=True, max_cols=12)   # 양식은 첫 시트 9칸만 씀
         src = wb.worksheets[0]
     else:
         wb, src = openpyxl.Workbook(), None
@@ -5559,13 +5559,13 @@ COMPANIES = ("이알씨", "켐코스")
 LEDGER_TPL_DIR = Path(os.getenv("TEAMHUB_LEDGER_TPL_DIR", str(Path(DB_PATH).parent / "ledger_tpl")))
 
 
-def xls_to_openpyxl(data: bytes):
+def xls_to_openpyxl(data: bytes, first_only: bool = False, max_cols: int = 0):
     """.xls(옛 엑셀) → openpyxl 통합문서: 값 + 글꼴·배경색·테두리·정렬·숫자 형식·열 너비·행 높이·병합·틀 고정까지 복사."""
     import xlrd
     import openpyxl
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
-    bk = xlrd.open_workbook(file_contents=data, formatting_info=True)
+    bk = xlrd.open_workbook(file_contents=data, formatting_info=True, on_demand=first_only)
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
@@ -5595,10 +5595,10 @@ def xls_to_openpyxl(data: bytes):
         fmt = (bk.format_map[xf.format_key].format_str if xf.format_key in bk.format_map else "") or "General"
         cache[xi] = (font, fill, border, align, fmt)
         return cache[xi]
-    for sh in bk.sheets():
+    for sh in ([bk.sheet_by_index(0)] if first_only else bk.sheets()):   # first_only: 첫 시트만 (원가계산서 양식 — 빠르게)
         ws = wb.create_sheet(sh.name)
         for r in range(sh.nrows):
-            for c in range(sh.ncols):
+            for c in range(min(sh.ncols, max_cols) if max_cols else sh.ncols):
                 cell = ws.cell(row=r + 1, column=c + 1)
                 ct, v = sh.cell_type(r, c), sh.cell_value(r, c)
                 if ct in (xlrd.XL_CELL_NUMBER, xlrd.XL_CELL_DATE):
