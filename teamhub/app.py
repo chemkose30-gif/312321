@@ -3096,7 +3096,7 @@ def inventory_put_settings(body: dict, _: dict = Depends(admin_user)):
             set_setting(c, "inv_upload_key", secrets.token_urlsafe(24))
         if "profit_public" in body:
             set_setting(c, "profit_public", "1" if body["profit_public"] else "0")
-        for k in ("inv_dir", "ledger_dir", "inbound_dir", "bank_dir", "cost_dir", "settle_dir", "imp_tpl_dir", "imp_doc_dir", "sales_path"):
+        for k in ("inv_dir", "ledger_dir", "inbound_dir", "bank_dir", "cost_dir", "settle_dir", "imp_tpl_dir", "imp_doc_dir", "sales_path", "deliv_dir"):
             if k in body:
                 set_setting(c, k, str(body[k] or "").strip())
         return inv_settings(c)
@@ -3110,7 +3110,8 @@ def inv_settings(c) -> dict:
             "settle_dir": get_setting(c, "settle_dir", "Z:\\VOL1\\공유문서\\★매출.수입관리대장\\통관 청구서 및 정산서"),
             "imp_tpl_dir": get_setting(c, "imp_tpl_dir", "Z:\\VOL1\\공유문서\\★매출.수입관리대장"),
             "imp_doc_dir": get_setting(c, "imp_doc_dir", "Z:\\VOL1\\업무용 파일\\aaa이알씨통관서류aaa\\주 이알씨 통관서류"),
-            "sales_path": get_setting(c, "sales_path", "")}
+            "sales_path": get_setting(c, "sales_path", ""),
+            "deliv_dir": get_setting(c, "deliv_dir", "\\\\192.168.219.2\\VOL1\\업무용 파일\\aaa납품서류aaa")}
 
 
 # ---- 📑 소비기한 임박 로트의 서류 갱신 (식향/향장) — 재고 엑셀은 올릴 때마다 바뀌므로 재고번호 기준으로 따로 보관
@@ -10202,7 +10203,7 @@ async def customs_pack(body: dict, _: dict = Depends(current_user)):
         "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name), "X-Files": str(len(out))})
 
 
-def _imp_doc_files(ids: list) -> list:
+def _imp_doc_files(ids: list, tag: bool = True) -> list:
     """imp_docs 파일 그대로 [(파일 이름, 내용)] — 이름 앞에 품목 폴더 이름의 괄호 속 품목을 붙여 어느 건 것인지 알게."""
     if not ids:
         return []
@@ -10217,14 +10218,182 @@ def _imp_doc_files(ids: list) -> list:
         case = next((x for x in parts[:-1] if _CASE_DIR.match(x)), "")
         m = re.search(r"\((.*)\)", case)
         first = re.split(r"[,+]|\s\d+(?:\.\d+)?\s*(?:kg|g|l|ml)\b", m[1] if m else case[7:], flags=re.I)[0]
-        tag = re.sub(r"[\\/:*?\"<>|]", "", first)[:40].strip()
-        out.append(((tag + "_" if tag else "") + parts[-1], f.read_bytes()))
+        name_tag = re.sub(r"[\\/:*?\"<>|]", "", first)[:40].strip()
+        out.append(((name_tag + "_" if name_tag and tag else "") + parts[-1], f.read_bytes()))
     return out
 
 
 def pdf_mask_zipname(t) -> str:
     import pdf_mask
     return pdf_mask.safe_name(str(t)) if t else ""
+
+
+# ---- 📁 납품서류 폴더 만들기: TeamHub 에서 작업을 만들면 사무실 PC(카톡 보기와 같이 1분마다)가 가져가서
+#      납품서류\<거래처>\<YYMMDD 품목 중량>\ 에 필증·확인증·COA 를 넣고, 지난 라벨(.dgz)을 양식으로 새 라벨을 만들어 넣음
+DELIV_DIR = Path(os.getenv("TEAMHUB_DELIV_DIR", str(Path(DB_PATH).parent / "deliveries")))
+
+
+def _deliv_table(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS delivery_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, customer TEXT NOT NULL, folder TEXT NOT NULL,
+        files TEXT NOT NULL DEFAULT '[]', labels TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending',
+        log TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL, done_at TEXT NOT NULL DEFAULT '')""")
+
+
+def _deliv_name(stem: str, pname: str, ext: str) -> str:
+    """'수입신고필증(식)' + 'Capric acid' → '수입신고필증(식)_CAPRIC ACID.jpg' (지금 납품서류에 쓰는 이름 모양)."""
+    import pdf_mask
+    stem = re.sub(r"_?(COA|수입신고필증|수입신고확인증)", r"\1", stem).strip(" _")
+    return pdf_mask.safe_name(f"{stem}_{pname.upper()}" if pname else stem) + ext
+
+
+@app.post("/api/delivery-jobs")
+async def delivery_create(body: dict, user: dict = Depends(current_user)):
+    """{customer, folder, items:[{pname, picks:[…필증 PDF 고른 것], files:[imp_doc id], label:{lot, mfg, exp, net, importer} | null}]}"""
+    import pdf_mask
+    customer = pdf_mask.safe_name(str(body.get("customer") or "").strip()) if str(body.get("customer") or "").strip() else ""
+    folder = pdf_mask.safe_name(str(body.get("folder") or "").strip()) if str(body.get("folder") or "").strip() else ""
+    if not customer or not folder:
+        raise HTTPException(400, "거래처와 폴더 이름을 넣어 주세요.")
+    files, labels, used = [], [], set()
+    for it in (body.get("items") or [])[:20]:
+        pname = str(it.get("pname") or "").strip()
+        out = []
+        if it.get("picks"):
+            out += [(nm, ".jpg", b) for nm, b in await asyncio.to_thread(_customs_images, it["picks"][:10], True)]
+        for nm, b in _imp_doc_files([int(x) for x in (it.get("files") or []) if str(x).isdigit()][:20], tag=False):
+            stem, dot, ext = nm.rpartition(".")
+            out.append((stem, "." + ext.lower(), b) if dot else (nm, "", b))
+        for stem, ext, b in out:
+            name = _deliv_name(stem, pname, ext)
+            k = 2
+            while name.lower() in used:
+                name = _deliv_name(f"{stem} ({k})", pname, ext)
+                k += 1
+            used.add(name.lower())
+            files.append((name, b))
+        lb = it.get("label")
+        if lb and pname:
+            labels.append({"pname": pname, "hint": str(it.get("hint") or pname), "new": {k: str(lb.get(k) or "").strip() for k in ("lot", "mfg", "exp", "net", "importer")}})
+    if not files and not labels:
+        raise HTTPException(400, "넣을 서류나 라벨이 없습니다.")
+    with db() as c:
+        _deliv_table(c)
+        jid = c.execute("INSERT INTO delivery_jobs (customer, folder, files, labels, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (customer, folder, json.dumps([n for n, _ in files], ensure_ascii=False), json.dumps(labels, ensure_ascii=False),
+                         user["name"], now())).lastrowid
+    d = DELIV_DIR / str(jid)
+    d.mkdir(parents=True, exist_ok=True)
+    for i, (_, b) in enumerate(files):
+        (d / str(i)).write_bytes(b)
+    return {"id": jid, "files": len(files), "labels": len(labels)}
+
+
+@app.get("/api/delivery-jobs")
+def delivery_list(_: dict = Depends(current_user)):
+    with db() as c:
+        _deliv_table(c)
+        rows = [dict(r) for r in c.execute("SELECT id, customer, folder, files, labels, status, log, path, created_by, created_at, done_at"
+                                           " FROM delivery_jobs ORDER BY id DESC LIMIT 30")]
+    for r in rows:
+        r["files"], r["labels"] = json.loads(r["files"]), [x["pname"] for x in json.loads(r["labels"])]
+    return rows
+
+
+@app.delete("/api/delivery-jobs/{jid}")
+def delivery_cancel(jid: int, _: dict = Depends(current_user)):
+    with db() as c:
+        _deliv_table(c)
+        c.execute("UPDATE delivery_jobs SET status = 'cancel' WHERE id = ? AND status = 'pending'", (jid,))
+    return {"ok": True}
+
+
+@app.get("/api/delivery-jobs/pending")
+def delivery_pending(_: dict = Depends(upload_user)):
+    """사무실 PC 가 가져갈 작업 (한글은 PowerShell 5 에서 깨지지 않게 _enc 로도)."""
+    q = urllib.parse.quote
+    with db() as c:
+        _deliv_table(c)
+        rows = [dict(r) for r in c.execute("SELECT id, customer, folder, files, labels FROM delivery_jobs WHERE status = 'pending' ORDER BY id LIMIT 5")]
+    return [{"id": r["id"], "customer_enc": q(r["customer"]), "folder_enc": q(r["folder"]),
+             "files": [{"n": i, "name_enc": q(n)} for i, n in enumerate(json.loads(r["files"]))],
+             "labels": [{"i": i, "pname_enc": q(x["pname"])} for i, x in enumerate(json.loads(r["labels"]))]} for r in rows]
+
+
+@app.get("/api/delivery-jobs/{jid}/file/{n}")
+def delivery_file(jid: int, n: int, _: dict = Depends(upload_user)):
+    f = DELIV_DIR / str(jid) / str(n)
+    if not f.exists():
+        raise HTTPException(404, "파일이 없습니다.")
+    return Response(content=f.read_bytes(), media_type="application/octet-stream")
+
+
+def _deliv_label(c, jid: int, i: int) -> dict:
+    _deliv_table(c)
+    r = c.execute("SELECT customer, labels FROM delivery_jobs WHERE id = ?", (jid,)).fetchone()
+    if not r:
+        raise HTTPException(404, "작업이 없습니다.")
+    labels = json.loads(r["labels"])
+    if not 0 <= i < len(labels):
+        raise HTTPException(404, "라벨이 없습니다.")
+    return {**labels[i], "customer": r["customer"]}
+
+
+@app.post("/api/delivery-jobs/{jid}/label/{i}/pick")
+def delivery_label_pick(jid: int, i: int, body: dict, _: dict = Depends(upload_user)):
+    """PC 가 보낸 지난 라벨 목록 [{p: '디에스에프/260202 Capric acid 20kg/카프릭 엑시드.dgz', t: 'yyyyMMddHHmm'}] 중
+    같은 품목의 가장 최근 라벨 → {pick: 번호 | -1}. 폴더 이름(영문 품목)·파일 이름(한글 품목) 둘 다 봄, 같은 거래처면 조금 더."""
+    with db() as c:
+        lb = _deliv_label(c, jid, i)
+    best, pick = (0.0, ""), -1
+    for k, x in enumerate((body.get("cands") or [])[:20000]):
+        parts = str(x.get("p") or "").replace("\\", "/").split("/")
+        if len(parts) < 2:
+            continue
+        names = [parts[-1].rsplit(".", 1)[0]] + [re.sub(r"^\d{6}\s*|\b\d+(?:\.\d+)?\s*(kg|g|l|ml)\b.*$|^\d+\)\s*", "", p, flags=re.I).strip() for p in parts[1:-1]]
+        s = max((_name_sim(lb["pname"], n) for n in names if n), default=0.0)
+        if s < 0.72:
+            continue
+        s += 0.15 if _nm(parts[0]) == _nm(lb["customer"]) else 0
+        key = (round(s, 1), str(x.get("t") or ""))
+        if key > best:
+            best, pick = key, k
+    return {"pick": pick}
+
+
+@app.post("/api/delivery-jobs/{jid}/label/{i}")
+async def delivery_label_make(jid: int, i: int, file: UploadFile = File(...), _: dict = Depends(upload_user),
+                              x_file_name: str = Header(default="")):
+    """PC 가 올린 지난 라벨(.dgz) → 새 값 넣은 라벨 (X-Report: 바꾼 내용)."""
+    import formtec
+    with db() as c:
+        lb = _deliv_label(c, jid, i)
+    src = urllib.parse.unquote(x_file_name or file.filename or "label.dgz").replace("\\", "/").split("/")[-1]
+    stem = src.rsplit(".", 1)[0]
+    try:
+        data, rep, missing = formtec.make_label(await file.read(), stem, lb["new"])
+    except Exception as e:
+        raise HTTPException(422, f"라벨을 못 만들었습니다: {e}")
+    names = {"lot": "Lot", "mfg": "제조일", "exp": "유통기한", "net": "내용량", "importer": "수입원"}
+    msg = "; ".join(f"{names.get(k, k)} {', '.join(v)}" for k, v in rep.items() if not k.startswith("keep_"))
+    keep = "; ".join(f"{names.get(k[5:], k[5:])} 값이 없어 그대로({', '.join(v)})" for k, v in rep.items() if k.startswith("keep_"))
+    if missing:
+        keep += ("; " if keep else "") + "라벨에서 못 찾은 칸: " + ", ".join(names[k] for k in missing)
+    return Response(content=data, media_type="application/octet-stream", headers={
+        "X-Name": urllib.parse.quote(src), "X-Report": urllib.parse.quote(f"{lb['pname']}: {msg or '바꾼 칸 없음'}" + (f" ({keep})" if keep else ""))})
+
+
+@app.post("/api/delivery-jobs/{jid}/done")
+def delivery_done(jid: int, body: dict, _: dict = Depends(upload_user)):
+    with db() as c:
+        _deliv_table(c)
+        c.execute("UPDATE delivery_jobs SET status = ?, log = ?, path = ?, done_at = ? WHERE id = ?",
+                  ("done" if body.get("ok") else "error", str(body.get("log") or "")[:4000], str(body.get("path") or "")[:500], now(), jid))
+    if body.get("ok"):
+        import shutil
+        shutil.rmtree(DELIV_DIR / str(jid), ignore_errors=True)
+    return {"ok": True}
 
 
 @app.get("/api/customs-doc/{src}/{sid}")

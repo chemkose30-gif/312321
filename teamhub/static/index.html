@@ -1573,7 +1573,7 @@ async function openOrderDocs(mid) {
       <div class="grid2" style="grid-template-columns:repeat(4,1fr)">
         <div><label>제품명 (라벨·COA)</label><input data-f="pname" value="${esc(l.item || it.name)}"></div>
         <div><label>CAS</label><input data-f="cas" value="${esc(l.cas || it.cas || '')}"></div>
-        <div><label>Lot No.</label><input data-f="lot_no" value="${esc(l.lot_no || l.bat_no || '')}"></div>
+        <div><label>Lot No. <small class="muted">(공급사 Batch)</small></label><input data-f="lot_no" value="${esc(l.bat_no || l.lot_no || '')}"></div>
         <div><label>원산지</label><input data-f="origin" value="${esc(l.origin || '')}"></div>
         <div><label>제조일</label><input data-f="mfg" value="${esc(l.mfg_date || '')}" placeholder="YYYY-MM-DD"></div>
         <div><label>유통기한</label><input data-f="exp" value="${esc(l.expiry || '')}" placeholder="YYYY-MM-DD"></div>
@@ -1592,6 +1592,9 @@ async function openOrderDocs(mid) {
         <select data-f="case">${it.cases.map((x, j) => `<option value="${j}">${esc(x.date)} · ${esc(x.supplier)} / ${esc(x.folder)}</option>`).join('')}<option value="-1">쓰지 않음</option></select>
         <div data-f="cnote" class="muted" style="font-size:12px"></div>
         <div data-f="cfiles" style="font-size:12.5px;margin-top:4px;display:flex;flex-wrap:wrap;gap:4px 14px"></div></div>
+      <div style="margin-top:6px"><label>🏷 폼텍 라벨 수입원 줄 <small class="muted">(납품서류에 넣을 때 지난 라벨에서 바꿈)</small></label>
+        <select data-f="imp"><option value="erc" ${it.cases.length ? 'selected' : ''}>이알씨가 직접 수입 → 수입원(판매원) : 주식회사 이알씨</option>
+          <option value="other" ${it.cases.length ? '' : 'selected'}>켐코스·내자 등에서 산 것 → 판매원 : 주식회사 이알씨</option><option value="">지난 라벨 그대로</option></select></div>
       <div data-f="ldocs" class="muted" style="font-size:12px;margin-top:6px"></div>
     </div>`;
   };
@@ -1650,7 +1653,7 @@ async function openOrderDocs(mid) {
       <button class="btn" id="odSt">📄 거래명세서</button>
       <button class="btn" id="odCustoms">🛃 필증·확인증</button>
       <button class="btn" id="odCoa">🧪 시험성적서(COA)</button>
-      <button class="btn" id="odXlsx" title="폼텍 디자인프로에서 기존 라벨 양식에 '데이터 병합'으로 불러올 엑셀">📥 폼텍용 엑셀</button>
+      <button class="btn" id="odDeliv" title="사무실 PC 가 납품서류 안 거래처 폴더에 '날짜 품목 중량' 폴더를 만들어 필증·확인증·COA 와 폼텍 라벨(.dgz)을 넣음">📁 납품서류에 넣기</button>
       <button class="btn primary" id="odLabel">🏷 라벨 인쇄</button>
     </div>`, (bg, close) => {
     bg.firstElementChild.classList.add('wide');
@@ -1661,7 +1664,7 @@ async function openOrderDocs(mid) {
         mfg: f('mfg').value.trim(), exp: f('exp').value.trim(), net: f('net').value.trim(), copies: Math.max(0, parseInt(f('copies').value) || 0),
         price: _num(f('price').value), sname: f('sname').value.trim(), spec: f('spec').value.trim(), unit: f('unit').value.trim(),
         decl: f('decl').value ? JSON.parse(f('decl').value) : null, conf: f('conf').value ? JSON.parse(f('conf').value) : null,
-        files: $$('[data-cf]:checked', el).map(x => +x.dataset.cf)};
+        files: $$('[data-cf]:checked', el).map(x => +x.dataset.cf), imp: f('imp').value};
     });
     const showCase = (el, first) => {
       const it = d.items[+el.dataset.i], ci = +$('[data-f="case"]', el).value, cs = ci >= 0 ? it.cases[ci] : null, box = $('[data-f="cfiles"]', el);
@@ -1724,7 +1727,7 @@ async function openOrderDocs(mid) {
       $('[data-f="lot"]', el).onchange = () => {
         const it = d.items[+el.dataset.i], li = +$('[data-f="lot"]', el).value, l = li >= 0 ? it.lots[li] : {};
         const set = (k, v) => { $(`[data-f="${k}"]`, el).value = v || ''; };
-        set('pname', l.item || it.name); set('cas', l.cas || it.cas); set('lot_no', l.lot_no || l.bat_no); set('origin', l.origin);
+        set('pname', l.item || it.name); set('cas', l.cas || it.cas); set('lot_no', l.bat_no || l.lot_no); set('origin', l.origin);
         set('mfg', l.mfg_date); set('exp', l.expiry);
         const pk = _packKg(l.packing);
         if (pk) { set('net', pk); const q = _num(it.qty), p = _num(pk); if (q && p) set('copies', Math.max(1, Math.ceil(q / p))); }
@@ -1770,15 +1773,50 @@ async function openOrderDocs(mid) {
       btn.disabled = false; btn.textContent = '🛃 필증·확인증';
     };
     $('#odCoa', bg).onclick = () => openCoaEditor(blocks(), d.company, $('#odCust', bg).value.trim());
-    $('#odXlsx', bg).onclick = async () => {
-      const b = blocks().filter(x => x.copies > 0);
-      if (!b.length) { toast('라벨 장수를 넣어 주세요.'); return; }
-      const res = await fetch('/api/label-xlsx', {method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token},
-        body: JSON.stringify({rows: b.map(x => ({pname: x.pname, cas: x.cas, net: x.net, lot_no: x.lot_no, mfg: x.mfg, exp: x.exp, origin: x.origin, copies: x.copies})),
-          storage: $('#lbStore', bg).value.trim(), customer: $('#odCust', bg).value.trim()})});
-      if (!res.ok) { toast('엑셀을 만들지 못했습니다.'); return; }
-      const a = document.createElement('a'); a.href = URL.createObjectURL(await res.blob()); a.download = `라벨데이터_${todayStr()}.xlsx`; a.click();
-      toast('폼텍 디자인프로 → 기존 라벨 열기 → 데이터 병합(엑셀 불러오기) 로 넣으세요.');
+    $('#odDeliv', bg).onclick = () => {
+      const b = blocks();
+      if (!b.length) { toast('품목이 없습니다.'); return; }
+      // 폴더 이름: '261215 Capric acid 20kg' (날짜 = 납기, 없으면 오늘)
+      const due = $('#odDue', bg).value.trim(), dm = due.match(/(\d{1,2})\s*[월/.\-]\s*(\d{1,2})/);
+      const t = new Date(), y = t.getFullYear();
+      let dd = todayStr();
+      if (dm) {
+        let dt = new Date(y, +dm[1] - 1, +dm[2]);
+        if (dt < new Date(y, t.getMonth(), t.getDate() - 60)) dt = new Date(y + 1, +dm[1] - 1, +dm[2]);
+        dd = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+      }
+      const ymd = dd.slice(2).replace(/-/g, '');
+      const q = x => `${x.it.qty ?? ''}${x.it.unit || 'kg'}`;
+      const nm = x => (x.pname || x.it.name).replace(/[\\/:*?"<>|]/g, ' ').trim();
+      const folder = b.length === 1 ? `${ymd} ${nm(b[0])} ${q(b[0])}` : `${ymd} ${nm(b[0])} 외 ${b.length - 1}건`;
+      openModal(`<h2>📁 납품서류에 넣기</h2>
+        <label>거래처 폴더 <small class="muted">(납품서류 안 — 이름이 조금 달라도 비슷한 폴더를 찾아 넣음, 없으면 새로 만듦)</small></label><input id="dvCust" value="${esc($('#odCust', bg).value.trim())}">
+        <label>새 폴더 이름</label><input id="dvFolder" value="${esc(folder)}">
+        <div class="muted" style="font-size:12.5px;margin-top:8px;line-height:1.7">${b.map(x => `<b>${esc(nm(x))}</b> — 서류 ${x.files.length + (x.decl ? 1 : 0) + (x.conf ? 1 : 0)}개${x.copies > 0 ? ` · 🏷 라벨 (Lot ${esc(x.lot_no || '—')} · 제조일 ${esc(x.mfg || '—')} · ${esc(x.net || '—')})` : ' · 라벨 없음 (장수 0)'}`).join('<br>')}
+          <br>라벨은 납품서류에 있는 <b>같은 품목의 가장 최근 라벨</b>을 양식으로 값만 바꿔 만듭니다. 처음 나가는 품목은 디자인프로로 직접 만들어 주세요.</div>
+        <div id="dvStat" style="font-size:13px;margin-top:8px;white-space:pre-wrap"></div>
+        <div class="actions"><button class="btn" data-close>닫기</button><span class="spacer"></span><button class="btn primary" id="dvGo">넣기</button></div>`, (bg2) => {
+        $('#dvGo', bg2).onclick = async () => {
+          const items = b.map(x => ({pname: nm(x), picks: [x.decl, x.conf].filter(Boolean), files: x.files,
+            label: x.copies > 0 ? {lot: x.lot_no, mfg: x.mfg, exp: x.exp, net: x.net, importer: x.imp} : null}));
+          const btn = $('#dvGo', bg2); btn.disabled = true; btn.textContent = '보내는 중…';
+          let r;
+          try { r = await api('/api/delivery-jobs', {method: 'POST', body: {customer: $('#dvCust', bg2).value.trim(), folder: $('#dvFolder', bg2).value.trim(), items}}); }
+          catch (e) { toast(e.message); btn.disabled = false; btn.textContent = '넣기'; return; }
+          btn.textContent = '사무실 PC 기다리는 중…';
+          const st = $('#dvStat', bg2);
+          st.textContent = `서류 ${r.files}개 · 라벨 ${r.labels}개를 보냈습니다. 사무실 PC 가 1분 안에 가져가 폴더에 넣습니다…`;
+          for (let k = 0; k < 40 && document.body.contains(bg2); k++) {   // 최대 4분 기다림
+            await new Promise(ok => setTimeout(ok, 6000));
+            const j = (await api('/api/delivery-jobs').catch(() => [])).find(x => x.id === r.id);
+            if (!j || j.status === 'pending') continue;
+            st.innerHTML = (j.status === 'done' ? '✅ 넣었습니다: ' : '⚠ 일부 실패: ') + `<b>${esc(j.path)}</b>\n` + esc(j.log);
+            btn.textContent = j.status === 'done' ? '완료' : '실패';
+            return;
+          }
+          if (document.body.contains(bg2)) st.textContent += '\n아직 PC 가 안 가져갔습니다 — PC 가 켜져 있고 카톡 보기 스크립트가 돌고 있는지 확인해 주세요. (작업은 남아 있어서 PC 가 켜지면 넣습니다)';
+        };
+      });
     };
     $('#odLabel', bg).onclick = async () => {
       const lo = layout(), b = blocks().filter(x => x.copies > 0), storage = $('#lbStore', bg).value.trim();
@@ -3049,7 +3087,7 @@ async function openInvSettings() {
   const s = await api('/api/inventory/settings');
   const host = location.origin;
   // 사무실 PC에서 도는 PowerShell 스크립트. -Install 로 실행하면 작업 스케줄러에 매일 등록까지 한다.
-  const script = (key, time, invDir, ledDir, inbDir, costDir, settleDir, impTplDir, impDocDir, salesPath) => `param([switch]$Install, [switch]$Pull, [switch]$Kakao, [switch]$KakaoTest)
+  const script = (key, time, invDir, ledDir, inbDir, costDir, settleDir, impTplDir, impDocDir, salesPath, delivDir) => `param([switch]$Install, [switch]$Pull, [switch]$Kakao, [switch]$KakaoTest)
 # TeamHub 자동 업로드: 폴더마다 파일 이름의 날짜가 가장 최근인 엑셀을 올립니다
 # (예: 재고 2026.10.01.xlsx → 다음 날 재고 2026.10.02.xlsx 가 생기면 그 파일. 날짜가 없으면 수정한 시각 기준)
 $jobs = @(
@@ -3118,7 +3156,68 @@ function Pull-Costs {
     } catch { Say "[원가계산서 받기] 실패($name): $($_.Exception.Message)" }
   }
 }
-if ($Pull) { Pull-Costs; exit }
+$delivDir = "${(delivDir || '').replace(/"/g, '')}"
+function Post-Json($url, $obj) {   # PowerShell 5 는 한글 JSON 을 깨뜨려서 UTF-8 바이트로
+  $b = [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 5 -Compress))
+  Invoke-RestMethod -Method Post -Uri $url -Headers @{ 'X-Upload-Key' = $key } -ContentType 'application/json; charset=utf-8' -Body $b -TimeoutSec 120
+}
+function Pull-Deliveries {
+  # TeamHub 서류·라벨에서 '납품서류에 넣기' 한 작업: 납품서류\\<거래처>\\<폴더> 를 만들어 서류를 넣고, 지난 라벨로 새 폼텍 라벨을 만들어 넣음
+  if (-not $delivDir) { return }
+  try { $resp = Invoke-RestMethod -Uri "${host}/api/delivery-jobs/pending" -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 30 } catch { return }
+  $list = @(foreach ($x in @($resp)) { foreach ($y in @($x)) { $y } })
+  $dgz = $null
+  foreach ($jb in $list) {
+    if (-not $jb.id) { continue }
+    $log = New-Object System.Collections.Generic.List[string]; $ok = $true; $target = ''
+    try {
+      if (-not (Test-Path -LiteralPath $delivDir)) { throw "납품서류 폴더를 찾을 수 없습니다: $delivDir (나스 연결 확인)" }
+      $cust = [uri]::UnescapeDataString($jb.customer_enc); $folder = [uri]::UnescapeDataString($jb.folder_enc)
+      $custDir = Join-Path $delivDir $cust
+      if (-not (Test-Path -LiteralPath $custDir)) {   # 이름이 조금 다른 거래처 폴더 (주식회사·괄호·띄어쓰기)
+        $n = $cust -replace '\\s|\\(|\\)|㈜|주식회사|\\(주\\)', ''
+        $m = @(Get-ChildItem -LiteralPath $delivDir -Directory -ErrorAction SilentlyContinue | Where-Object { $x = $_.Name -replace '\\s|\\(|\\)|㈜|주식회사|\\(주\\)', ''; $x.Length -ge 2 -and $n.Length -ge 2 -and ($x -eq $n -or $x.Contains($n) -or $n.Contains($x)) })
+        if ($m.Count -eq 1) { $custDir = $m[0].FullName } else { New-Item -ItemType Directory -Path $custDir -ErrorAction Stop | Out-Null; $log.Add("거래처 폴더 새로 만듦: $cust") }
+      }
+      $target = Join-Path $custDir $folder
+      if (-not (Test-Path -LiteralPath $target)) { New-Item -ItemType Directory -Path $target -ErrorAction Stop | Out-Null }
+      foreach ($f in @($jb.files)) {
+        $name = [uri]::UnescapeDataString($f.name_enc); $dest = Join-Path $target $name
+        if (Test-Path -LiteralPath $dest) { $log.Add("이미 있어 그대로 둠: $name"); continue }
+        $tmp = Join-Path $env:TEMP ("teamhub_deliv_" + $jb.id + "_" + $f.n)
+        Invoke-WebRequest -Uri ("${host}/api/delivery-jobs/" + $jb.id + "/file/" + $f.n) -Headers @{ 'X-Upload-Key' = $key } -OutFile $tmp -UseBasicParsing -TimeoutSec 120
+        Move-Item -LiteralPath $tmp -Destination $dest -Force -ErrorAction Stop
+        $log.Add("서류: $name")
+      }
+      foreach ($lb in @($jb.labels)) {
+        $pn = [uri]::UnescapeDataString($lb.pname_enc)
+        if ($null -eq $dgz) {   # 납품서류 안 지난 라벨 목록 (한 번만)
+          $root = $delivDir.TrimEnd('\\')
+          $dgz = @(Get-ChildItem -LiteralPath $delivDir -Filter *.dgz -File -Recurse -Depth 5 -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ p = $_.FullName.Substring($root.Length).TrimStart('\\').Replace('\\', '/'); t = $_.LastWriteTime.ToString('yyyyMMddHHmm'); f = $_.FullName } })
+        }
+        $pick = (Post-Json ("${host}/api/delivery-jobs/" + $jb.id + "/label/" + $lb.i + "/pick") @{ cands = @($dgz | ForEach-Object { @{ p = $_.p; t = $_.t } }) }).pick
+        if ($pick -lt 0 -or $pick -ge $dgz.Count) { $log.Add("라벨: '$pn' 지난 라벨(.dgz)을 납품서류에서 못 찾음 — 디자인프로로 직접 만들어 주세요"); continue }
+        $src = $dgz[$pick]
+        $tin = Join-Path $env:TEMP 'teamhub_label_in.dgz'; $tout = Join-Path $env:TEMP 'teamhub_label_out.dgz'; $thd = Join-Path $env:TEMP 'teamhub_label_hd.txt'
+        Copy-Item -LiteralPath $src.f $tin -Force
+        $fn = [uri]::EscapeDataString([IO.Path]::GetFileName($src.f))
+        $code = curl.exe -s -X POST -H "X-Upload-Key: $key" -H "X-File-Name: $fn" -F "file=@$tin" -D $thd -o $tout -w "%{http_code}" ("${host}/api/delivery-jobs/" + $jb.id + "/label/" + $lb.i)
+        if ("$code" -ne '200') { $log.Add("라벨: '$pn' 만들기 실패 ($code) — 양식: $($src.p)"); $ok = $false; continue }
+        $hd = Get-Content -LiteralPath $thd
+        $nm = ($hd | Where-Object { $_ -match '^X-Name:\\s*(\\S+)' } | Select-Object -First 1) -replace '^X-Name:\\s*', ''
+        $rep = ($hd | Where-Object { $_ -match '^X-Report:\\s*(\\S+)' } | Select-Object -First 1) -replace '^X-Report:\\s*', ''
+        $nm = if ($nm) { [uri]::UnescapeDataString($nm.Trim()) } else { [IO.Path]::GetFileName($src.f) }
+        $dest = Join-Path $target $nm
+        if (Test-Path -LiteralPath $dest) { $dest = Join-Path $target ([IO.Path]::GetFileNameWithoutExtension($nm) + " (새).dgz") }
+        Move-Item -LiteralPath $tout -Destination $dest -Force -ErrorAction Stop
+        $log.Add("라벨: " + [IO.Path]::GetFileName($dest) + " ← 양식 " + $src.p + " · " + $(if ($rep) { [uri]::UnescapeDataString($rep.Trim()) } else { '' }))
+      }
+    } catch { $ok = $false; $log.Add("실패: " + $_.Exception.Message) }
+    try { Post-Json ("${host}/api/delivery-jobs/" + $jb.id + "/done") @{ ok = $ok; log = ($log -join "\`n"); path = $target } | Out-Null } catch {}
+    Say ("[납품서류] " + $target + " — " + ($log -join ' / '))
+  }
+}
+if ($Pull) { Pull-Costs; Pull-Deliveries; exit }
 function Kakao-Once($test) {
   # 한 번: 켐코스 방 창을 찾아 찍고 올림. 못 찾으면 이 PC 에 열린 카톡 창 제목들을 같이 알려 줌
   $cfg = Invoke-RestMethod -Uri "${host}/api/kakao/config" -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 30
@@ -3196,6 +3295,7 @@ function Kakao-Watch {
   while ($true) {
     $wait = 60
     try { $wait = Kakao-Once $false } catch { Say "[카톡] $($_.Exception.Message)" }
+    try { Pull-Deliveries } catch { Say "[납품서류] $($_.Exception.Message)" }
     Start-Sleep -Seconds $wait
   }
 }
@@ -3250,7 +3350,7 @@ foreach ($job in $jobs) {
   const installer = (key, time) => ['@echo off', 'if not exist C:\\TeamHub mkdir C:\\TeamHub', 'set "SELF=%~f0"',
     `powershell -NoProfile -ExecutionPolicy Bypass -Command "$s=[IO.File]::ReadAllText($env:SELF,[Text.Encoding]::UTF8); $i=$s.IndexOf('#'+'PS-START'); [IO.File]::WriteAllText('C:\\TeamHub\\teamhub_inventory.ps1', $s.Substring($i), (New-Object Text.UTF8Encoding $true))"`,
     'powershell -NoProfile -ExecutionPolicy Bypass -File C:\\TeamHub\\teamhub_inventory.ps1 -Install',
-    'echo.', 'pause', 'exit /b', '#PS-START'].join('\r\n') + '\r\n' + script(key, time, $('#invDir').value, $('#ledDir').value, $('#inbDir').value, $('#costDir').value, $('#settleDir').value, $('#impTplDir').value, $('#impDocDir').value, $('#salesPath').value).replace(/\n/g, '\r\n') + '\r\n';
+    'echo.', 'pause', 'exit /b', '#PS-START'].join('\r\n') + '\r\n' + script(key, time, $('#invDir').value, $('#ledDir').value, $('#inbDir').value, $('#costDir').value, $('#settleDir').value, $('#impTplDir').value, $('#impDocDir').value, $('#salesPath').value, $('#delivDir').value).replace(/\n/g, '\r\n') + '\r\n';
   const download = (name, text, bom) => {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([(bom ? '\ufeff' : '') + text], {type: 'application/octet-stream'}));
@@ -3272,6 +3372,7 @@ foreach ($job in $jobs) {
       <label>📒 수입관리대장 폴더 <small class="muted">— 이름에 '수입관리대장'이 들어간 최신 엑셀을 양식으로 올림 (비워 두면 안 올림)</small></label><input id="impTplDir" value="${esc(s.imp_tpl_dir || '')}" placeholder="예: Z:\\VOL1\\공유문서\\★매출.수입관리대장">
       <label>📎 통관서류 폴더 <small class="muted">— 수입신고필증·인보이스·송금증 PDF, 최근 60일 안에 생긴 새 파일만 올려 AI가 읽음 (비워 두면 안 올림)</small></label><input id="impDocDir" value="${esc(s.imp_doc_dir || '')}" placeholder="예: Z:\\VOL1\\업무용 파일\\aaa이알씨통관서류aaa\\주 이알씨 통관서류">
       <label>🧾 매출관리대장 파일 <small class="muted">— 매출관리대장(수금 내역) 엑셀 <b>파일 경로</b>를 그대로 (그 파일을 양식으로 올리고, 채운 파일도 같은 폴더에 저장 · 비워 두면 안 함)</small></label><input id="salesPath" value="${esc(s.sales_path || '')}" placeholder="예: Z:\\VOL1\\공유문서\\★매출.수입관리대장\\매출관리대장 2026.xlsx">
+      <label>📁 납품서류 폴더 <small class="muted">— 서류·라벨에서 '납품서류에 넣기' 를 누르면 PC 가 여기 &lt;거래처&gt;\&lt;날짜 품목 중량&gt; 폴더를 만들어 필증·확인증·COA·폼텍 라벨을 넣음 (카톡 보기와 같이 1분마다)</small></label><input id="delivDir" value="${esc(s.deliv_dir || '')}" placeholder="예: \\\\192.168.219.2\\VOL1\\업무용 파일\\aaa납품서류aaa">
       <label>📋 인바운딩(수입 예정) 파일이 있는 곳 <small class="muted">— 공유문서 폴더(이름에 'Inbound' 가 들어간 엑셀을 찾음) 또는 파일 경로 그대로</small></label><input id="inbDir" value="${esc(s.inbound_dir || '')}">
       <div class="muted" style="font-size:12px;margin-top:4px">탐색기 주소창의 경로를 그대로 붙여넣으세요. 폴더 안에서 파일 이름 날짜가 가장 최근인 파일을 올립니다.</div>
     </div>
@@ -3308,10 +3409,10 @@ foreach ($job in $jobs) {
       await save({new_key: true}); toast('키를 만들었습니다. 이제 ② 폴더 확인 → ③ 설치 파일을 받으세요.');
     };
     const key = () => { const k = $('#upKey', bg).value; if (!k) toast('먼저 ① 키 만들기를 누르세요.'); return k; };
-    const DIRK = {invDir: 'inv_dir', ledDir: 'ledger_dir', inbDir: 'inbound_dir', costDir: 'cost_dir', settleDir: 'settle_dir', impTplDir: 'imp_tpl_dir', impDocDir: 'imp_doc_dir', salesPath: 'sales_path'};
+    const DIRK = {invDir: 'inv_dir', ledDir: 'ledger_dir', inbDir: 'inbound_dir', costDir: 'cost_dir', settleDir: 'settle_dir', impTplDir: 'imp_tpl_dir', impDocDir: 'imp_doc_dir', salesPath: 'sales_path', delivDir: 'deliv_dir'};
     Object.keys(DIRK).forEach(id => $('#' + id, bg).onchange = e => save({[DIRK[id]]: e.target.value}));
     $('#dlInstall', bg).onclick = () => { const k = key(); if (k) download('TeamHub_install.cmd', installer(k, $('#upTime', bg).value || '18:00'), false); };
-    $('#dlScript', bg).onclick = () => { const k = key(); if (k) download('teamhub_inventory.ps1', script(k, $('#upTime', bg).value, $('#invDir', bg).value, $('#ledDir', bg).value, $('#inbDir', bg).value, $('#costDir', bg).value, $('#settleDir', bg).value, $('#impTplDir', bg).value, $('#impDocDir', bg).value, $('#salesPath', bg).value).replace(/\n/g, '\r\n'), true); };
+    $('#dlScript', bg).onclick = () => { const k = key(); if (k) download('teamhub_inventory.ps1', script(k, $('#upTime', bg).value, $('#invDir', bg).value, $('#ledDir', bg).value, $('#inbDir', bg).value, $('#costDir', bg).value, $('#settleDir', bg).value, $('#impTplDir', bg).value, $('#impDocDir', bg).value, $('#salesPath', bg).value, $('#delivDir', bg).value).replace(/\n/g, '\r\n'), true); };
   });
 }
 
