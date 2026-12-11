@@ -5420,9 +5420,13 @@ def _cost_cands_raw(idx: dict, item: str) -> list:
     return sorted(hits, key=lambda x: (x["customs_date"] or "", x["id"]))
 
 
+COST_DATE_TOL = 2      # 매입처·통관일자 칸 날짜와 원가계산서 통관일이 이만큼(일) 안이면 같은 건
+
+
 def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optional[dict]:
-    """판매 줄 → 원가계산서 줄. hint(이카운트 통관일자 'Hocheng 260102' / 일계장 매입처 'LYS 260915')의 날짜가 맞으면(±7일) 그것,
-    아니면 공급사가 맞는 것 중 판매일 전 1년 안(선납 판매는 판매일 뒤 45일까지)에 통관된 가장 가까운 것."""
+    """판매 줄 → 원가계산서 줄. hint(이카운트 통관일자 'Hocheng 260102' / 일계장 매입처 'LYS 260915')에 날짜가 있으면
+    그 날짜 ±COST_DATE_TOL일 안의 원가계산서만 (없으면 못 붙임 — 다른 통관 건에 잘못 붙지 않게).
+    날짜가 없으면 공급사가 맞는 것 중 판매일 전 1년 안(선납 판매는 판매일 뒤 45일까지)에 통관된 가장 가까운 것."""
     cand = _cost_cands(idx, item)
     if not cand:
         return _cost_by_hint(idx, item, hint)
@@ -5441,8 +5445,9 @@ def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optiona
         if cd:
             near = sorted((abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days), i, x)
                           for i, x in enumerate(cand) if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "") and sup_ok(x))
-            if near and near[0][0] <= 7:
+            if near and near[0][0] <= COST_DATE_TOL:
                 return {**near[0][2], **tag, "exact": near[0][0] == 0}
+            return None
     if not sale_date:
         pool = [x for x in cand if sup_ok(x)]
         return {**pool[-1], **tag, "exact": False} if pool else None
@@ -5457,8 +5462,8 @@ def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optiona
 
 
 def _cost_by_hint(idx: dict, item: str, hint: str) -> Optional[dict]:
-    """품목 이름이 원가계산서와 꽤 달라도, 통관일자 칸('Lluch 260917')의 공급사·날짜(±7일)가 맞는 원가계산서 안에서
-    이름이 가장 비슷한 품목 (단어가 겹치거나 비슷한 정도 0.55 이상)."""
+    """품목 이름이 원가계산서와 꽤 달라도, 통관일자 칸('Lluch 260917')의 공급사·날짜가 맞는 원가계산서 안에서
+    이름이 가장 비슷한 품목 (단어가 겹치거나 비슷한 정도 0.55 이상). 날짜는 ±COST_DATE_TOL일."""
     import difflib
     m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)", hint or "")
     words = [w for w in re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", hint or "", flags=re.I).split() if len(w) >= 2]
@@ -5472,7 +5477,7 @@ def _cost_by_hint(idx: dict, item: str, hint: str) -> Optional[dict]:
     toks = {t for t in re.findall(r"[a-z가-힣]{3,}", item_base(item).lower())}
     best = None
     bydate = _cc(idx)["bydate"]
-    near = [x for k in range(-7, 8) for x in bydate.get((cd + timedelta(days=k)).strftime("%Y-%m-%d"), [])]
+    near = [x for k in range(-COST_DATE_TOL, COST_DATE_TOL + 1) for x in bydate.get((cd + timedelta(days=k)).strftime("%Y-%m-%d"), [])]
     for x in near:
         if not any(_sup_same(w, x["supplier"] or "") or w[:4].lower() in (x["supplier"] or "").lower() for w in words):
             continue
@@ -5496,6 +5501,18 @@ def cost_miss_reason(idx: dict, item: str, sale_date: str, hint: str = "") -> st
                 return f"{d} 통관 원가계산서에 이 품목이 없음 (그 원가계산서 품목: {', '.join(same[:4])})"
             return f"{d} 통관 원가계산서가 팀허브에 없음 — 원가계산 폴더에 있으면 PC 자동 업로드로 올라옴"
         return "같은 품목 원가계산서 없음"
+    m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)", hint or "")
+    if m:
+        d = f"20{m[1]}-{m[2]}-{m[3]}"
+        try:
+            cd = datetime.strptime(d, "%Y-%m-%d")
+            dated = [x for x in cand if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "")]
+            if dated:
+                x = min(dated, key=lambda x: abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days))
+                return (f"{d} ±{COST_DATE_TOL}일 통관 원가계산서에 이 품목이 없음 "
+                        f"(가장 가까운 {x['supplier']} {x['customs_date']} — 날짜가 맞는지 확인)")
+        except ValueError:
+            pass
     last = cand[-1]
     return f"원가계산서 통관일이 판매일과 멀어 못 붙임 (가장 가까운 {last['supplier']} {last['customs_date']})"
 
