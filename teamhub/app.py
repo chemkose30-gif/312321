@@ -4915,6 +4915,10 @@ def impdoc_read_run():
                 d = c.execute("SELECT id, filename FROM imp_docs WHERE status = 'new' ORDER BY id LIMIT 1").fetchone()
             if not d:
                 break
+            if not impdoc_needs_ai(d["filename"]):        # 이미 올라온 사진·오래된 건도 AI 안 씀
+                with db() as c:
+                    c.execute("UPDATE imp_docs SET status = 'skip' WHERE id = ?", (d["id"],))
+                continue
             f = IMP_DOC_DIR / str(d["id"])
             try:
                 mt = (mimetypes.guess_type(d["filename"].lower())[0] or "application/pdf") if f.exists() else ""
@@ -5181,6 +5185,23 @@ def impdoc_unzip(name: str, data: bytes) -> list:
     return out
 
 
+def impdoc_needs_ai(name: str) -> bool:
+    """AI 로 읽을 서류인지: 사진(입고사진·카톡 사진)과 통관한 지 60일 넘은 건 폴더(밀린 파일 한꺼번에 올릴 때)는 보관만.
+    → 서류·라벨 · 원가에서 파일로는 그대로 쓰고, AI 비용·시간은 안 씀."""
+    parts = name.replace("\\", "/").split("/")
+    low = parts[-1].lower()
+    if any("사진" in x for x in parts) or low.startswith("kakaotalk") or (low.endswith((".jpg", ".jpeg", ".png")) and not re.search(r"필증|확인증|invoice|인보이스|송금|b/?l", low, re.I)):
+        return False
+    for x in parts[:-1]:
+        m = re.match(r"(\d{2})(\d{2})(\d{2})\b", x)
+        if m:
+            try:
+                return (datetime.now() - datetime(2000 + int(m[1]), int(m[2]), int(m[3]))).days <= 60
+            except ValueError:
+                return True       # 261299 처럼 '출고 전' 임시 번호 → 진행 중인 건
+    return True
+
+
 def impdoc_save(name: str, data: bytes, by: str) -> bool:
     """서류 하나 저장 (형식이 안 맞거나 같은 이름·크기가 이미 있으면 False)."""
     name = name.replace("\\", "/").strip("/")[-300:]   # 사무실 PC 는 '2026/10월/Lluch/수입신고필증.pdf' 처럼 폴더 안 경로로 보냄
@@ -5190,8 +5211,8 @@ def impdoc_save(name: str, data: bytes, by: str) -> bool:
     with db() as c:
         if c.execute("SELECT 1 FROM imp_docs WHERE filename = ? AND size = ?", (name, len(data))).fetchone():
             return False
-        did = c.execute("INSERT INTO imp_docs (filename, size, uploaded_by, uploaded_at) VALUES (?, ?, ?, ?)",
-                        (name, len(data), by, now())).lastrowid
+        did = c.execute("INSERT INTO imp_docs (filename, size, status, uploaded_by, uploaded_at) VALUES (?, ?, ?, ?, ?)",
+                        (name, len(data), "new" if impdoc_needs_ai(name) else "skip", by, now())).lastrowid
     (IMP_DOC_DIR / str(did)).write_bytes(data)
     return True
 
