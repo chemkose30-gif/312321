@@ -9458,6 +9458,387 @@ def kakao_reread(_: dict = Depends(admin_user)):
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- 카톡 발주 → 서류·라벨 (재고 로트·필증·확인증·이전 단가 찾기)
+def _nm(s: str) -> str:
+    return re.sub(r"[^0-9a-z가-힣]", "", (s or "").lower())
+
+
+def _name_sim(a: str, b: str) -> float:
+    """품목 이름 비슷한 정도 0~1 (괄호 안은 빼고도 비교)."""
+    import difflib
+    best = 0.0
+    strip = lambda s: re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", s or "")
+    for x, y in ((a, b), (strip(a), strip(b)), (strip(a), b), (a, strip(b))):
+        nx, ny = _nm(x), _nm(y)
+        if not nx or not ny:
+            continue
+        if nx == ny:
+            return 1.0
+        short, long_ = sorted((nx, ny), key=len)
+        if len(short) >= 3 and short in long_:
+            best = max(best, 0.8 + 0.2 * len(short) / len(long_))
+        tx = {t for t in re.split(r"[^0-9a-z가-힣]+", x.lower()) if len(t) >= 2}
+        ty = {t for t in re.split(r"[^0-9a-z가-힣]+", y.lower()) if len(t) >= 2}
+        if tx and ty:
+            best = max(best, len(tx & ty) / len(tx | ty))
+        best = max(best, difflib.SequenceMatcher(None, nx, ny).ratio() * 0.9)
+    return best
+
+
+def _doc_index_table(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS doc_index (
+        src TEXT NOT NULL, sid INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL DEFAULT '',
+        dated TEXT NOT NULL DEFAULT '', items TEXT NOT NULL DEFAULT '[]', text TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (src, sid))""")
+
+
+def _doc_path(src: str, sid: int) -> Path:
+    return (IMP_DOC_DIR if src == "imp" else LOT_DOC_DIR) / str(sid)
+
+
+def _index_pdf(data: bytes) -> tuple:
+    """PDF → (종류 decl/conf/'', 품목들, 글자 전부)."""
+    import pypdfium2 as pdfium
+    import pdf_mask
+    pdf = pdfium.PdfDocument(data)
+    try:
+        txt = ""
+        for i in range(len(pdf)):
+            tp = pdf[i].get_textpage()
+            txt += tp.get_text_range() + "\n"
+            tp.close()
+        kind = pdf_mask.doc_kind(txt[:20000])
+        items = []
+        if kind == "decl":
+            for i in range(len(pdf)):
+                for it in pdf_mask.decl_items(pdf[i]):
+                    items.append({"page": i, "no": it["no"], "name": it["name"], "use": it["use"], "blob": it["blob"][:1500]})
+        elif kind == "conf":
+            for i in range(len(pdf)):
+                ci = pdf_mask.conf_info(pdf[i])
+                if ci["name"]:
+                    items.append({"page": i, "no": "", "name": ci["name"], "use": "", "bl": ci["bl"], "blob": ci["blob"][:3000]})
+        return kind, items, re.sub(r"\s+", " ", txt)[:30000]
+    finally:
+        pdf.close()
+
+
+def _doc_index_update(c):
+    """새로 올라온 PDF(수입서류·로트 서류)를 읽어 필증/확인증이면 품목을 적어 둠 (한 번만)."""
+    _doc_index_table(c)
+    done = {(r[0], r[1]) for r in c.execute("SELECT src, sid FROM doc_index")}
+    todo = [("imp", r["id"], r["filename"], r["extract"]) for r in c.execute("SELECT id, filename, extract FROM imp_docs")]
+    todo += [("lot", r["id"], r["filename"], "") for r in c.execute("SELECT id, filename FROM lot_docs WHERE filename != ''")]
+    for src, sid, fname, ext in todo:
+        if (src, sid) in done or not str(fname).lower().endswith(".pdf"):
+            continue
+        p = _doc_path(src, sid)
+        kind, items, text = "", [], ""
+        try:
+            if p.exists() and p.stat().st_size < 30 * 1024 * 1024:
+                kind, items, text = _index_pdf(p.read_bytes())
+        except Exception:
+            pass
+        dated = ""
+        try:
+            dated = (json.loads(ext or "{}") or {}).get("decl_date") or ""
+        except Exception:
+            pass
+        if not dated:
+            m = re.search(r"(20\d\d)[.\-/년 ]+(\d{1,2})[.\-/월 ]+(\d{1,2})", text)
+            dated = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}" if m else ""
+        c.execute("INSERT OR REPLACE INTO doc_index (src, sid, kind, filename, dated, items, text) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  (src, sid, kind, str(fname).split("/")[-1], dated, json.dumps(items, ensure_ascii=False), text if kind else ""))
+
+
+def _use_of(s: str) -> str:
+    s = s or ""
+    if "식향" in s or "식품" in s:
+        return "식향"
+    if "향장" in s or "화장" in s:
+        return "향장"
+    return ""
+
+
+def _flat(s: str) -> str:
+    return re.sub(r"\s+", "", (s or "")).upper()
+
+
+def _num_qty(s: str):
+    """'10kg x2' · '20KG' · '25 kg/drum' → (10.0, 'kg')."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(kg|g|l|ml|lb)\b", (s or "").lower())
+    return (float(m.group(1)), m.group(2)) if m else (None, "")
+
+
+def _prepare_order(c, order: dict, text: str) -> dict:
+    _doc_index_update(c)
+    docs = [dict(r) for r in c.execute("SELECT src, sid, kind, filename, dated, items, text FROM doc_index WHERE kind != ''")]
+    for d in docs:
+        d["items"] = json.loads(d["items"] or "[]")
+
+    # 거래처: 이전 문서·이카운트 거래처 중 가장 비슷한 이름
+    cname = (order.get("customer") or "").strip()
+    names = {r[0] for r in c.execute("SELECT DISTINCT customer_name FROM quotes WHERE customer_name != ''")}
+    names |= {r[0] for r in c.execute("SELECT name FROM ecount_customers WHERE name != ''")}
+    scored = sorted(((_name_sim(cname, n), n) for n in names), reverse=True) if cname else []
+    cust = scored[0][1] if scored and scored[0][0] >= 0.6 else cname
+    last = c.execute("SELECT * FROM quotes WHERE customer_name = ? ORDER BY doc_type = 'statement' DESC, quote_date DESC, id DESC LIMIT 1",
+                     (cust,)).fetchone()
+    customer = {"name": cust, "asked": cname, "known": bool(last),
+                "candidates": [n for s, n in scored[:5] if s >= 0.4]}
+    if last:
+        for k in ("cust_cd", "customer_contact", "customer_phone", "customer_email", "customer_biz_no", "customer_ceo",
+                  "customer_address", "customer_fax", "payment_terms", "transport", "vat_mode"):
+            customer[k] = last[k] if k in last.keys() else ""
+    else:
+        r = c.execute("SELECT code FROM ecount_customers WHERE name = ?", (cust,)).fetchone()
+        customer["cust_cd"] = r[0] if r else ""
+
+    lots_all = [dict(r) for r in c.execute("SELECT id, item, cas, fema, kind, lot_no, bat_no, packing, origin, mfg_date, expiry,"
+                                           " customs_date, stock_qty, location FROM inv_lots")]
+    out_items = []
+    for it in order.get("items") or []:
+        name = re.sub(r"\s*(식향|향장)\s*", " ", (it.get("name") or "")).strip()
+        use = _use_of(it.get("name") or "") or _use_of(text if len(order.get("items") or []) == 1 else "")
+        # 재고 로트: 이름이 비슷한 것 → 재고 있는 것 먼저, 오래된(먼저 들어온) 것부터
+        cands = []
+        for l in lots_all:
+            s = _name_sim(name, l["item"])
+            if s >= 0.55:
+                cands.append((s, l))
+        if cands:
+            top = max(s for s, _ in cands)
+            cands = [(s, l) for s, l in cands if s >= top - 0.15]
+        cands.sort(key=lambda x: (-(1 if (x[1]["stock_qty"] or 0) > 0 else 0), x[1]["customs_date"] or "9999", x[1]["expiry"] or "9999"))
+        lots = []
+        for s, l in cands[:12]:
+            l = dict(l)
+            l["key"] = lot_key(l)
+            l["score"] = round(s, 2)
+            l["docs"] = [dict(d) for d in c.execute("SELECT id, kind, doc_date, new_expiry, filename FROM lot_docs WHERE lot_key = ? ORDER BY id DESC",
+                                                    (l["key"],))]
+            lots.append(l)
+        cas = next((l["cas"] for l in lots if l["cas"]), "")
+
+        # 이전 단가 (같은 거래처 → 아무 거래처) · 이카운트 품목코드
+        prev = None
+        for where, args in (("q.customer_name = ?", (cust,)), ("1 = 1", ())):
+            best = (0, None)
+            for r in c.execute(f"SELECT i.name, i.spec, i.unit, i.unit_price, i.prod_cd, i.cas_no, i.origin, q.quote_date, q.customer_name, q.doc_type"
+                               f" FROM quote_items i JOIN quotes q ON q.id = i.quote_id WHERE {where} AND i.name != ''"
+                               f" ORDER BY q.doc_type = 'statement' DESC, q.quote_date DESC, i.id DESC LIMIT 3000", args):
+                s = 1.0 if cas and r["cas_no"] and r["cas_no"].strip() == cas.strip() else _name_sim(name, r["name"])
+                if s > best[0] + 0.001:
+                    best = (s, dict(r))
+            if best[0] >= 0.7:
+                prev = best[1]
+                break
+        prod = None
+        if prev and prev.get("prod_cd"):
+            prod = {"code": prev["prod_cd"]}
+        else:
+            ps = sorted(((_name_sim(name, r["name"]), dict(r)) for r in c.execute("SELECT code, name, spec, unit, price FROM ecount_products")),
+                        key=lambda x: -x[0])
+            if ps and ps[0][0] >= 0.75:
+                prod = ps[0][1]
+
+        # 필증: 품목 칸에 CAS·Bat·Lot 이 있거나 이름이 비슷한 것, 용도(식향/향장)가 맞으면 더
+        keys = []
+        for l in lots[:4]:
+            for k, w in (("bat_no", 3), ("lot_no", 2)):
+                v = _flat(l.get(k))
+                if len(v) >= 4:
+                    keys.append((v, w, l["id"]))
+        decl = []
+        for d in docs:
+            if d["kind"] != "decl":
+                continue
+            for x in d["items"]:
+                blob = _flat(x["blob"])
+                s = 2 * _name_sim(name, x["name"])
+                lot_hit = None
+                if cas and _flat(cas) in blob:
+                    s += 3
+                for v, w, lid in keys:
+                    if v in blob:
+                        s += w
+                        lot_hit = lot_hit or lid
+                if use and x["use"]:
+                    s += 1 if x["use"] == use else -1.5
+                if s >= 1.6:
+                    decl.append({"src": d["src"], "sid": d["sid"], "page": x["page"], "no": x["no"], "name": x["name"], "use": x["use"],
+                                 "filename": d["filename"], "dated": d["dated"], "lot_id": lot_hit, "score": round(s, 2),
+                                 "n_items": len(d["items"])})
+        decl.sort(key=lambda x: (-x["score"], -int(re.sub(r"\D", "", x["dated"])[:8] or 0)))
+        decl = decl[:6]
+        # 확인증: 같은 B/L 의 필증과 짝 · 이름 · CAS
+        decl_texts = {(d["src"], d["sid"]): _flat(d["text"]) for d in docs if d["kind"] == "decl"}
+        top_decl = [(x["src"], x["sid"]) for x in decl[:2]]
+        conf = []
+        for d in docs:
+            if d["kind"] != "conf":
+                continue
+            for x in d["items"]:
+                s = 2 * _name_sim(name, x["name"])
+                if cas and _flat(cas) in _flat(x["blob"]):
+                    s += 2
+                bl = _flat(x.get("bl"))
+                if len(bl) >= 6 and any(bl in decl_texts.get(k, "") for k in top_decl):
+                    s += 3
+                if s >= 1.6:
+                    conf.append({"src": d["src"], "sid": d["sid"], "page": x["page"], "no": "", "name": x["name"], "use": "",
+                                 "filename": d["filename"], "dated": d["dated"], "score": round(s, 2)})
+        conf.sort(key=lambda x: -x["score"])
+        out_items.append({"name": name, "qty": it.get("qty"), "unit": it.get("unit") or "kg", "use": use, "cas": cas,
+                          "lots": lots, "prev": prev, "prod": prod, "decl": decl, "conf": conf[:6]})
+    company = {k: get_setting(c, "company_" + k) for k in COMPANY_KEYS}
+    return {"customer": customer, "items": out_items, "company": company, "due": order.get("due") or "",
+            "note": order.get("note") or "", "address": order.get("address") or "",
+            "storage": get_setting(c, "label_storage", "직사광선을 피하고 서늘하고 건조한 곳에 밀봉하여 보관"),
+            "label_layout": get_setting(c, "label_layout", "")}
+
+
+@app.get("/api/kakao/{mid}/prepare")
+def kakao_prepare(mid: int, _: dict = Depends(current_user)):
+    with db() as c:
+        _kakao_table(c)
+        r = c.execute("SELECT * FROM kakao_msgs WHERE id = ?", (mid,)).fetchone()
+        if not r:
+            raise HTTPException(404, "메시지가 없습니다.")
+        order = json.loads(r["order_json"] or "{}")
+        res = _prepare_order(c, order, r["text"])
+        res["msg"] = {"id": r["id"], "sender": r["sender"], "sent_at": r["sent_at"], "text": r["text"]}
+        return res
+
+
+@app.post("/api/order-prepare")
+def order_prepare(body: dict, _: dict = Depends(current_user)):
+    """카톡 말고 손으로 넣은 주문도: {customer, items:[{name, qty, unit}]}"""
+    with db() as c:
+        return _prepare_order(c, body, "")
+
+
+@app.post("/api/label-settings")
+def label_settings(body: dict, _: dict = Depends(current_user)):
+    with db() as c:
+        if "storage" in body:
+            set_setting(c, "label_storage", str(body["storage"])[:300])
+        if "layout" in body:
+            set_setting(c, "label_layout", json.dumps(body["layout"], ensure_ascii=False)[:2000])
+    return {"ok": True}
+
+
+@app.get("/api/coa-template")
+def coa_template(name: str = "", lot: str = "", _: dict = Depends(current_user)):
+    with db() as c:
+        tpl = get_setting(c, "coa_tpl:" + _nm(name), "") if name else ""
+        res = get_setting(c, "coa_res:" + lot.lower(), "") if lot else ""
+        return {"rows": json.loads(tpl) if tpl else [], "results": json.loads(res) if res else {}}
+
+
+@app.post("/api/coa-template")
+def coa_template_save(body: dict, _: dict = Depends(current_user)):
+    """COA 시험 항목·기준은 품목별로, 결과는 로트별로 저장 (다음에 그대로)."""
+    rows = [[str(x)[:200] for x in r[:2]] for r in (body.get("rows") or []) if isinstance(r, list) and r and str(r[0]).strip()][:40]
+    with db() as c:
+        if body.get("name"):
+            set_setting(c, "coa_tpl:" + _nm(body["name"]), json.dumps(rows, ensure_ascii=False))
+        if body.get("lot"):
+            res = {str(k)[:200]: str(v)[:200] for k, v in (body.get("results") or {}).items()}
+            set_setting(c, "coa_res:" + str(body["lot"]).lower(), json.dumps(res, ensure_ascii=False))
+    return {"ok": True}
+
+
+def _customs_images(picks: list, gap: bool = True, dpi: int = 150) -> list:
+    """고른 필증 품목·확인증 쪽 → [(파일 이름, JPG)] — 값 가림, 필증은 그 품목만 (품목이 여럿이면 빈 갑지도)."""
+    import io
+    import pypdfium2 as pdfium
+    import pdf_mask
+    out, used, gap_done = [], {}, set()
+
+    def uniq(n):
+        used[n] = used.get(n, 0) + 1
+        return n if used[n] == 1 else f"{n} {used[n]}"
+
+    def jpg(im):
+        b = io.BytesIO()
+        im.convert("RGB").save(b, "JPEG", quality=90, optimize=True)
+        return b.getvalue()
+
+    for p in picks:
+        src = "lot" if p.get("src") == "lot" else "imp"
+        path = _doc_path(src, int(p.get("sid") or 0))
+        if not path.exists():
+            continue
+        data = path.read_bytes()
+        pdf = pdfium.PdfDocument(data)
+        try:
+            txt = "".join(pdf[i].get_textpage().get_text_range() for i in range(min(3, len(pdf))))
+            kind = pdf_mask.doc_kind(txt)
+            page = int(p.get("page") or 0)
+            if not kind or page >= len(pdf):
+                continue
+            if kind == "conf":
+                plan = [(uniq("수입신고확인증_" + pdf_mask.safe_name(pdf_mask.conf_name(pdf[page]) or "제품")), page, [])]
+            else:
+                per = {i: pdf_mask.decl_items(pdf[i]) for i in range(len(pdf))}
+                total = sum(len(v) for v in per.values())
+                its = per.get(page, [])
+                it = next((x for x in its if x["no"] == str(p.get("no"))), its[0] if its else None)
+                if not it:
+                    continue
+                plan = []
+                if gap and total > 1 and (src, p.get("sid")) not in gap_done:
+                    gap_done.add((src, p.get("sid")))
+                    plan.append((uniq("수입신고필증_갑지"), 0, [x["span"] for x in per.get(0, [])]))
+                nm = "수입신고필증_" + pdf_mask.safe_name(it["name"] or f"품목{it['no']}") + (f" ({it['use']})" if it["use"] else "")
+                plan.append((uniq(nm), page, [x["span"] for x in its if x is not it]))
+        finally:
+            pdf.close()
+        for nm, pg, spans in plan:
+            d = pdfium.PdfDocument(data)
+            try:
+                out.append((nm, jpg(pdf_mask.render_masked(d[pg], dpi / 72, kind, True, spans))))
+            finally:
+                d.close()
+    return out
+
+
+@app.post("/api/customs-pack")
+async def customs_pack(body: dict, _: dict = Depends(current_user)):
+    import io
+    import zipfile
+    picks = (body.get("picks") or [])[:30]
+    if not picks:
+        raise HTTPException(400, "고른 서류가 없습니다.")
+    out = await asyncio.to_thread(_customs_images, picks, body.get("gap", True) is not False)
+    if not out:
+        raise HTTPException(404, "서류 파일을 찾지 못했습니다.")
+    if len(out) == 1:
+        name, media, data = out[0][0] + ".jpg", "image/jpeg", out[0][1]
+    else:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+            for nm, b in out:
+                z.writestr(nm + ".jpg", b)
+        name, media, data = (pdf_mask_zipname(body.get("title")) or "수입서류") + ".zip", "application/zip", buf.getvalue()
+    return Response(content=data, media_type=media, headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name), "X-Files": str(len(out))})
+
+
+def pdf_mask_zipname(t) -> str:
+    import pdf_mask
+    return pdf_mask.safe_name(str(t)) if t else ""
+
+
+@app.get("/api/customs-doc/{src}/{sid}")
+def customs_doc_file(src: str, sid: int, _: dict = Depends(current_user)):
+    """원본 PDF 보기."""
+    p = _doc_path("lot" if src == "lot" else "imp", sid)
+    if not p.exists():
+        raise HTTPException(404, "파일이 없습니다.")
+    return Response(content=p.read_bytes(), media_type="application/pdf")
+
 if __name__ == "__main__":
     uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8100")),
                 proxy_headers=True, forwarded_allow_ips="127.0.0.1")

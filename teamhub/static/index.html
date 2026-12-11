@@ -1493,7 +1493,8 @@ async function renderKakao() {
           ${r.status !== 'done' ? `<button class="btn sm" data-st="done">✔ 처리함</button>` : ''}
           ${r.status !== 'ignored' ? `<button class="btn sm" data-st="ignored">무시</button>` : ''}
           ${r.status !== 'new' ? `<button class="btn sm" data-st="new">되돌리기</button>` : ''}
-          <button class="btn sm" data-no="1">발주 아님</button></div>` : ''}
+          <button class="btn sm" data-no="1">발주 아님</button>
+          <button class="btn sm primary" data-docs="1">📄 서류·라벨</button></div>` : ''}
       </div>`).join('')
       : `<div class="muted" style="padding:20px 0;text-align:center">${k.show === 'orders' ? '아직 찾은 발주가 없습니다.' : '아직 읽은 메시지가 없습니다.'}</div>`}
     <details style="margin-top:14px" ${d.rows.length ? '' : 'open'}><summary style="cursor:pointer;font-weight:600">🖥 PC 가 마지막으로 찍은 화면 ${d.snap_at ? `<small class="muted">(${ago(d.snap_at)})</small>` : ''}</summary>
@@ -1515,6 +1516,7 @@ async function renderKakao() {
   if ($('#kkReread')) $('#kkReread').onclick = async () => { try { await api('/api/kakao-reread', {method: 'POST'}); toast('읽는 중… 30초쯤 뒤 새로고침'); } catch (e) { toast(e.message); } };
   $$('[data-k] [data-st]').forEach(b => b.onclick = async () => { await api('/api/kakao/' + b.closest('[data-k]').dataset.k, {method: 'POST', body: {status: b.dataset.st}}); renderKakao(); });
   $$('[data-k] [data-yes]').forEach(b => b.onclick = async () => { await api('/api/kakao/' + b.closest('[data-k]').dataset.k, {method: 'POST', body: {is_order: true}}); k.show = 'orders'; renderKakao(); });
+  $$('[data-k] [data-docs]').forEach(b => b.onclick = () => openOrderDocs(b.closest('[data-k]').dataset.k));
   $$('[data-k] [data-no]').forEach(b => b.onclick = async () => { await api('/api/kakao/' + b.closest('[data-k]').dataset.k, {method: 'POST', body: {is_order: false}}); renderKakao(); });
   if ($('#kkSet')) $('#kkSet').onclick = () => {
     openModal(`<h2>💬 카톡 발주 설정</h2>
@@ -1526,6 +1528,289 @@ async function renderKakao() {
     });
   };
   state.kakaoTimer = setInterval(() => { if (state.view === 'kakao' && !$('.modal-bg')) renderKakao(); else clearInterval(state.kakaoTimer); }, 60000);
+}
+
+// ---------------------------------------------------------------- 카톡 발주 → 서류·라벨
+const LABEL_PRESETS = {
+  '2x4': {name: '8칸 2×4 (99.1×67.7mm · 폼텍 3108 등)', cols: 2, rows: 4, w: 99.1, h: 67.7, top: 13.1, left: 4.65, gx: 2.5, gy: 0},
+  '2x5': {name: '10칸 2×5 (99.1×55.8mm)', cols: 2, rows: 5, w: 99.1, h: 55.8, top: 8.95, left: 4.65, gx: 2.5, gy: 0},
+  '2x3': {name: '6칸 2×3 (99.1×93.1mm)', cols: 2, rows: 3, w: 99.1, h: 93.1, top: 8.85, left: 4.65, gx: 2.5, gy: 0},
+  '2x7': {name: '14칸 2×7 (99.1×38.1mm)', cols: 2, rows: 7, w: 99.1, h: 38.1, top: 15.15, left: 4.65, gx: 2.5, gy: 0},
+  '1x2': {name: '2칸 1×2 (199.6×143.5mm)', cols: 1, rows: 2, w: 199.6, h: 143.5, top: 5, left: 5.2, gx: 0, gy: 0},
+  '1x1': {name: '1칸 A4 전체 (200×287mm)', cols: 1, rows: 1, w: 200, h: 287, top: 5, left: 5, gx: 0, gy: 0},
+};
+const _num = v => { const n = parseFloat(String(v ?? '').replace(/,/g, '')); return isFinite(n) ? n : null; };
+const _packKg = s => { const m = String(s || '').toLowerCase().match(/(\d+(?:\.\d+)?)\s*(kg|g|l|ml)\b/); return m ? m[1] + m[2] : ''; };
+
+async function openOrderDocs(mid) {
+  let d;
+  try { d = await api(`/api/kakao/${mid}/prepare`); } catch (e) { toast(e.message); return; }
+  const lay = (() => { try { return {preset: '2x4', ...LABEL_PRESETS['2x4'], ...JSON.parse(d.label_layout || '{}')}; } catch (e) { return {preset: '2x4', ...LABEL_PRESETS['2x4']}; } })();
+  const lotTxt = l => [l.item, l.lot_no && 'Lot ' + l.lot_no, l.bat_no && 'Bat ' + l.bat_no, l.stock_qty != null ? `재고 ${l.stock_qty}` : '', l.expiry && '~' + l.expiry].filter(Boolean).join(' · ');
+  const docTxt = x => `${x.name}${x.use ? ' (' + x.use + ')' : ''} · ${x.filename}${x.dated ? ' · ' + x.dated : ''}${x.no ? ' · 란 ' + x.no : ''}`;
+  const docVal = x => JSON.stringify({src: x.src, sid: x.sid, page: x.page, no: x.no});
+  const itemHtml = (it, i) => {
+    const l = it.lots[0] || {};
+    const pk = _packKg(l.packing);
+    const qn = _num(it.qty), pn = _num(pk);
+    const copies = qn && pn && pn > 0 ? Math.max(1, Math.ceil(qn / pn)) : 1;
+    return `<div class="card" data-i="${i}" style="margin:10px 0;padding:12px;box-shadow:none;border:1px solid var(--line)">
+      <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center"><b style="font-size:15px">${i + 1}. ${esc(it.name)}</b> <span>${it.qty ?? ''}${esc(it.unit || '')}</span>
+        ${it.use ? `<span class="tag">${esc(it.use)}</span>` : ''}</div>
+      <label>재고 로트 ${it.lots.length ? `<small class="muted">(재고 있는 것 · 먼저 들어온 것부터)</small>` : '<small class="down">— 재고에서 이 품목을 못 찾았습니다. 아래 칸에 직접 넣어 주세요.</small>'}</label>
+      <select data-f="lot">${it.lots.map((x, j) => `<option value="${j}">${esc(lotTxt(x))}</option>`).join('')}<option value="-1">직접 입력</option></select>
+      <div class="grid2" style="grid-template-columns:repeat(4,1fr)">
+        <div><label>제품명 (라벨·COA)</label><input data-f="pname" value="${esc(l.item || it.name)}"></div>
+        <div><label>CAS</label><input data-f="cas" value="${esc(l.cas || it.cas || '')}"></div>
+        <div><label>Lot No.</label><input data-f="lot_no" value="${esc(l.lot_no || l.bat_no || '')}"></div>
+        <div><label>원산지</label><input data-f="origin" value="${esc(l.origin || '')}"></div>
+        <div><label>제조일</label><input data-f="mfg" value="${esc(l.mfg_date || '')}" placeholder="YYYY-MM-DD"></div>
+        <div><label>유통기한</label><input data-f="exp" value="${esc(l.expiry || '')}" placeholder="YYYY-MM-DD"></div>
+        <div><label>라벨 중량 (한 통)</label><input data-f="net" value="${esc(pk || ((it.qty ?? '') + (it.unit || '')))}"></div>
+        <div><label>라벨 장수</label><input data-f="copies" type="number" min="0" value="${copies}"></div>
+        <div><label>단가 ${it.prev ? `<small class="muted" title="${esc(it.prev.customer_name)} ${esc(it.prev.quote_date)}">(전에 ${esc(it.prev.quote_date.slice(2))})</small>` : ''}</label><input data-f="price" class="num" value="${it.prev ? won(it.prev.unit_price) : ''}"></div>
+        <div><label>명세서 품명</label><input data-f="sname" value="${esc(it.prev?.name || l.item || it.name)}"></div>
+        <div><label>규격</label><input data-f="spec" value="${esc(it.prev?.spec || '')}"></div>
+        <div><label>단위</label><input data-f="unit" value="${esc(it.prev?.unit || it.unit || 'kg')}"></div>
+      </div>
+      <div class="grid2">
+        <div><label>🛃 수입신고필증 ${it.decl.length ? '' : '<small class="muted">— 못 찾음</small>'}</label><select data-f="decl">${it.decl.map(x => `<option value='${esc(docVal(x))}'>${esc(docTxt(x))}</option>`).join('')}<option value="">넣지 않음</option></select></div>
+        <div><label>🛃 수입신고확인증 ${it.conf.length ? '' : '<small class="muted">— 못 찾음</small>'}</label><select data-f="conf">${it.conf.map(x => `<option value='${esc(docVal(x))}'>${esc(docTxt(x))}</option>`).join('')}<option value="">넣지 않음</option></select></div>
+      </div>
+      <div data-f="ldocs" class="muted" style="font-size:12px;margin-top:6px"></div>
+    </div>`;
+  };
+  const c = d.customer;
+  openModal(`<h2>📄 서류·라벨 <small class="muted">${esc(d.msg.sender)} · ${esc(d.msg.sent_at)}</small></h2>
+    <div style="white-space:pre-wrap;font-size:12.5px;background:var(--bg);border-radius:8px;padding:8px 10px;max-height:110px;overflow:auto">${esc(d.msg.text)}</div>
+    <div class="grid2">
+      <div><label>거래처 ${c.known ? '<small class="muted">(전에 거래한 곳 — 정보 자동)</small>' : c.asked ? '<small class="down">(처음 보는 거래처 — 확인해 주세요)</small>' : ''}</label>
+        <input id="odCust" list="odCustList" value="${esc(c.name)}"><datalist id="odCustList">${(c.candidates || []).map(n => `<option value="${esc(n)}">`).join('')}</datalist></div>
+      <div><label>납기</label><input id="odDue" value="${esc(d.due)}"></div>
+    </div>
+    <div id="odItems">${d.items.map(itemHtml).join('') || '<div class="muted" style="padding:14px 0">발주에서 품목을 못 읽었습니다.</div>'}</div>
+    <details style="margin-top:6px"><summary style="cursor:pointer;font-weight:600">🏷 라벨 설정 <small class="muted">(라벨지 · 보관방법)</small></summary>
+      <div class="grid2">
+        <div><label>라벨지</label><select id="lbPreset">${Object.entries(LABEL_PRESETS).map(([k, v]) => `<option value="${k}" ${lay.preset === k ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}<option value="custom" ${lay.preset === 'custom' ? 'selected' : ''}>직접 (아래 숫자)</option></select></div>
+        <div><label>몇 번째 칸부터 <small class="muted">(쓰다 남은 라벨지)</small></label><input id="lbStart" type="number" min="1" value="1"></div>
+      </div>
+      <div class="grid2" style="grid-template-columns:repeat(4,1fr)" id="lbNums">
+        ${[['cols', '가로 칸'], ['rows', '세로 칸'], ['w', '라벨 폭 mm'], ['h', '라벨 높이 mm'], ['top', '위 여백 mm'], ['left', '왼쪽 여백 mm'], ['gx', '가로 간격 mm'], ['gy', '세로 간격 mm']]
+          .map(([k, t]) => `<div><label>${t}</label><input data-lb="${k}" type="number" step="0.05" value="${lay[k]}"></div>`).join('')}
+      </div>
+      <label>보관방법 (라벨에 들어감)</label><input id="lbStore" value="${esc(d.storage)}">
+      <label style="display:flex;gap:6px;align-items:center;margin-top:8px;font-weight:400"><input type="checkbox" id="lbLine" style="width:auto"> 테두리 선 그리기 (위치 맞춰 볼 때)</label>
+      <div class="muted" style="font-size:12px;margin-top:4px">인쇄할 때 <b>여백 없음 · 배율 100%(실제 크기)</b>로 찍어야 칸이 맞습니다. 먼저 보통 종이에 찍어 라벨지와 겹쳐 보세요.</div>
+    </details>
+    <div class="actions" style="flex-wrap:wrap;gap:6px">
+      <button class="btn" data-close>닫기</button><span class="spacer"></span>
+      <button class="btn" id="odSt">📄 거래명세서</button>
+      <button class="btn" id="odCustoms">🛃 필증·확인증</button>
+      <button class="btn" id="odCoa">🧪 시험성적서(COA)</button>
+      <button class="btn primary" id="odLabel">🏷 라벨 인쇄</button>
+    </div>`, (bg, close) => {
+    bg.firstElementChild.classList.add('wide');
+    const blocks = () => $$('[data-i]', bg).map(el => {
+      const it = d.items[+el.dataset.i], f = k => $(`[data-f="${k}"]`, el);
+      const li = +f('lot').value, lot = li >= 0 ? it.lots[li] : null;
+      return {it, lot, el, pname: f('pname').value.trim(), cas: f('cas').value.trim(), lot_no: f('lot_no').value.trim(), origin: f('origin').value.trim(),
+        mfg: f('mfg').value.trim(), exp: f('exp').value.trim(), net: f('net').value.trim(), copies: Math.max(0, parseInt(f('copies').value) || 0),
+        price: _num(f('price').value), sname: f('sname').value.trim(), spec: f('spec').value.trim(), unit: f('unit').value.trim(),
+        decl: f('decl').value ? JSON.parse(f('decl').value) : null, conf: f('conf').value ? JSON.parse(f('conf').value) : null};
+    });
+    const showLotDocs = el => {
+      const it = d.items[+el.dataset.i], li = +$('[data-f="lot"]', el).value, lot = li >= 0 ? it.lots[li] : null;
+      $('[data-f="ldocs"]', el).innerHTML = lot && lot.docs.length ? '이 로트에 올린 서류: ' + lot.docs.map(x => x.filename
+        ? `<a href="#" data-ldf="${x.id}">📎 ${esc(x.kind)} ${esc(x.filename)}</a>` : `${esc(x.kind)} ${esc(x.doc_date)}`).join(' · ') : '';
+      $$('[data-ldf]', el).forEach(a => a.onclick = async e => {
+        e.preventDefault();
+        const res = await fetch(`/api/inventory/docs/${a.dataset.ldf}/file`, {headers: {Authorization: 'Bearer ' + state.token}});
+        if (res.ok) window.open(URL.createObjectURL(await res.blob()), '_blank'); else toast('파일을 못 열었습니다.');
+      });
+    };
+    $$('[data-i]', bg).forEach(el => {
+      showLotDocs(el);
+      $('[data-f="lot"]', el).onchange = () => {
+        const it = d.items[+el.dataset.i], li = +$('[data-f="lot"]', el).value, l = li >= 0 ? it.lots[li] : {};
+        const set = (k, v) => { $(`[data-f="${k}"]`, el).value = v || ''; };
+        set('pname', l.item || it.name); set('cas', l.cas || it.cas); set('lot_no', l.lot_no || l.bat_no); set('origin', l.origin);
+        set('mfg', l.mfg_date); set('exp', l.expiry);
+        const pk = _packKg(l.packing);
+        if (pk) { set('net', pk); const q = _num(it.qty), p = _num(pk); if (q && p) set('copies', Math.max(1, Math.ceil(q / p))); }
+        // 이 로트와 이어진 필증이 있으면 그걸로
+        const hit = it.decl.findIndex(x => x.lot_id === l.id);
+        if (hit >= 0) $('[data-f="decl"]', el).selectedIndex = hit;
+        showLotDocs(el);
+      };
+    });
+    const layout = () => {
+      const p = $('#lbPreset', bg).value, o = {preset: p};
+      $$('[data-lb]', bg).forEach(i => o[i.dataset.lb] = parseFloat(i.value) || 0);
+      return o;
+    };
+    $('#lbPreset', bg).onchange = () => { const p = LABEL_PRESETS[$('#lbPreset', bg).value]; if (p) $$('[data-lb]', bg).forEach(i => i.value = p[i.dataset.lb]); };
+    $$('[data-lb]', bg).forEach(i => i.oninput = () => { $('#lbPreset', bg).value = 'custom'; });
+
+    $('#odSt', bg).onclick = () => {
+      const b = blocks(), cust = $('#odCust', bg).value.trim();
+      const same = cust === c.name;
+      const tpl = {doc_type: 'statement', customer_name: cust, quote_date: todayStr(), status: 'sent', vat_mode: (same && c.vat_mode) || 'separate',
+        title: '', delivery: $('#odDue', bg).value.trim() ? '납기 ' + $('#odDue', bg).value.trim() : '', valid_until: '',
+        payment_terms: same ? c.payment_terms || '' : '', transport: same ? c.transport || '' : '', note: '',
+        items: b.map(x => ({cas_no: x.cas, name: x.sname || x.pname, prod_cd: x.it.prod?.code || '', spec: x.spec, unit: x.unit,
+          qty: x.it.qty, unit_price: x.price, origin: x.origin, note: x.lot_no ? 'Lot ' + x.lot_no : ''}))};
+      if (same) ['cust_cd', 'customer_contact', 'customer_phone', 'customer_email', 'customer_biz_no', 'customer_ceo', 'customer_address', 'customer_fax'].forEach(k => tpl[k] = c[k] || '');
+      openQuoteForm(null, null, tpl, 'statement');
+    };
+    $('#odCustoms', bg).onclick = async () => {
+      const picks = [];
+      blocks().forEach(x => { if (x.decl) picks.push({...x.decl}); if (x.conf) picks.push({...x.conf}); });
+      if (!picks.length) { toast('넣을 필증·확인증이 없습니다 (못 찾았으면 수입서류에 PDF 를 먼저 올려 주세요).'); return; }
+      const btn = $('#odCustoms', bg); btn.disabled = true; btn.textContent = '만드는 중…';
+      try {
+        const res = await fetch('/api/customs-pack', {method: 'POST', headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + state.token},
+          body: JSON.stringify({picks, title: `${$('#odCust', bg).value.trim() || '납품'}_수입서류_${todayStr()}`})});
+        if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || '만들지 못했습니다.');
+        const cd = res.headers.get('Content-Disposition') || '', m = cd.match(/filename\*=UTF-8''([^;]+)/);
+        const a = document.createElement('a'); a.href = URL.createObjectURL(await res.blob()); a.download = m ? decodeURIComponent(m[1]) : '수입서류.zip'; a.click();
+        toast(`값을 가린 그림 ${res.headers.get('X-Files') || ''}장을 받았습니다.`);
+      } catch (e) { toast(e.message); }
+      btn.disabled = false; btn.textContent = '🛃 필증·확인증';
+    };
+    $('#odCoa', bg).onclick = () => openCoaEditor(blocks(), d.company, $('#odCust', bg).value.trim());
+    $('#odLabel', bg).onclick = async () => {
+      const lo = layout(), b = blocks().filter(x => x.copies > 0), storage = $('#lbStore', bg).value.trim();
+      if (!b.length) { toast('라벨 장수를 넣어 주세요.'); return; }
+      api('/api/label-settings', {method: 'POST', body: {layout: lo, storage}}).catch(() => {});
+      printLabels(b, lo, Math.max(1, parseInt($('#lbStart', bg).value) || 1), storage, d.company, $('#lbLine', bg).checked);
+    };
+  });
+}
+
+function printLabels(blocks, lo, start, storage, co, line) {
+  const per = Math.max(1, (lo.cols | 0) * (lo.rows | 0));
+  const labels = [];
+  for (let i = 1; i < start; i++) labels.push(null);
+  blocks.forEach(x => { for (let k = 0; k < x.copies; k++) labels.push(x); });
+  const pages = [];
+  for (let i = 0; i < labels.length; i += per) pages.push(labels.slice(i, i + per));
+  const fs = Math.max(0.55, Math.min(1.6, Math.min(lo.w / 99.1, lo.h / 67.7)));   // 라벨 크기에 맞춰 글자 크기
+  const row = (k, v) => v ? `<tr><th>${k}</th><td>${esc(v)}</td></tr>` : '';
+  const one = x => !x ? '' : `<div class="in">
+      <div class="co">${esc(co.company_name || '')}</div>
+      <div class="nm">${esc(x.pname)}</div>
+      <table>${row('CAS No.', x.cas)}${row('Net Wt.', x.net)}${row('Lot No.', x.lot_no)}${row('Mfg. Date', x.mfg)}${row('Exp. Date', x.exp)}${row('Origin', x.origin)}</table>
+      ${storage ? `<div class="st">보관방법: ${esc(storage)}</div>` : ''}
+      <div class="ad">${esc([co.address, co.phone && 'TEL ' + co.phone, co.fax && 'FAX ' + co.fax].filter(Boolean).join(' · '))}</div></div>`;
+  const pos = i => { const r = Math.floor(i / lo.cols), col = i % lo.cols; return `left:${lo.left + col * (lo.w + lo.gx)}mm;top:${lo.top + r * (lo.h + lo.gy)}mm`; };
+  const w = window.open('', '_blank');
+  if (!w) { toast('팝업이 차단되었습니다. 브라우저에서 팝업을 허용해 주세요.'); return; }
+  w.document.write(`<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>라벨 ${esc(blocks.map(b => b.pname).join(', '))}</title>
+  <style>
+    @page{size:A4;margin:0}
+    *{box-sizing:border-box}
+    html,body{margin:0;padding:0;font-family:Arial,"Malgun Gothic","Apple SD Gothic Neo",sans-serif;color:#000}
+    .page{width:210mm;height:297mm;position:relative;overflow:hidden;page-break-after:always}
+    .page:last-child{page-break-after:auto}
+    .lb{position:absolute;width:${lo.w}mm;height:${lo.h}mm;overflow:hidden;${line ? 'outline:0.2mm dashed #999;' : ''}}
+    .in{position:absolute;inset:${(3.5 * fs).toFixed(2)}mm ${(4.5 * fs).toFixed(2)}mm;display:flex;flex-direction:column}
+    .co{font-size:${(8 * fs).toFixed(1)}pt;font-weight:700;color:#333;border-bottom:0.3mm solid #000;padding-bottom:0.8mm}
+    .nm{font-size:${(13 * fs).toFixed(1)}pt;font-weight:800;margin:${(1.5 * fs).toFixed(2)}mm 0;line-height:1.15;word-break:break-word}
+    table{border-collapse:collapse;font-size:${(8.5 * fs).toFixed(1)}pt;line-height:1.35}
+    th{text-align:left;font-weight:600;padding-right:3mm;white-space:nowrap;vertical-align:top;width:${(21 * fs).toFixed(1)}mm}
+    td{word-break:break-all}
+    .st{font-size:${(7 * fs).toFixed(1)}pt;margin-top:auto;padding-top:1mm}
+    .ad{font-size:${(6.5 * fs).toFixed(1)}pt;color:#333;border-top:0.2mm solid #000;margin-top:1mm;padding-top:0.6mm}
+    .bar{position:fixed;top:0;left:0;right:0;background:#fffbe6;border-bottom:1px solid #e5d9a6;padding:8px 12px;font-size:13px}
+    @media print{.bar{display:none}}
+    @media screen{body{background:#888;padding:46px 0 20px}.page{background:#fff;margin:0 auto 12px;box-shadow:0 2px 8px rgba(0,0,0,.3)}}
+  </style></head><body>
+  <div class="bar">🏷 라벨 ${labels.length - (start - 1)}장 · A4 ${pages.length}쪽 — 인쇄 창에서 <b>여백: 없음</b>, <b>배율: 100%(실제 크기)</b>로 찍어 주세요. <button onclick="print()">인쇄</button></div>
+  ${pages.map(p => `<div class="page">${p.map((x, i) => `<div class="lb" style="${pos(i)}">${one(x)}</div>`).join('')}</div>`).join('')}
+  <script>setTimeout(()=>print(),400)<\/script></body></html>`);
+  w.document.close();
+}
+
+async function openCoaEditor(blocks, co, cust) {
+  if (!blocks.length) return;
+  const DEF = [['Appearance', ''], ['Odor', ''], ['Specific Gravity (20℃)', ''], ['Refractive Index (20℃)', ''], ['Purity (GC)', '']];
+  const data = await Promise.all(blocks.map(x => api(`/api/coa-template?name=${encodeURIComponent(x.pname)}&lot=${encodeURIComponent(x.lot_no || '')}`).catch(() => ({rows: [], results: {}}))));
+  const tab = (x, i) => {
+    const t = data[i], rows = t.rows.length ? t.rows : DEF;
+    const docs = (x.lot?.docs || []).filter(dd => dd.filename);
+    return `<div class="card" data-ci="${i}" style="margin:10px 0;padding:12px;box-shadow:none;border:1px solid var(--line)">
+      <b>${esc(x.pname)}</b> <small class="muted">Lot ${esc(x.lot_no || '-')} · 제조 ${esc(x.mfg || '-')} · 유통 ${esc(x.exp || '-')}</small>
+      ${docs.length ? `<div style="font-size:12px;margin-top:4px">📎 이 로트에 올린 제조사 서류: ${docs.map(dd => `<a href="#" data-cdf="${dd.id}">${esc(dd.filename)}</a>`).join(' · ')}</div>` : ''}
+      <table class="qitems" style="margin-top:6px"><thead><tr><th>시험 항목</th><th>기준 (Specification)</th><th>결과 (Result)</th><th></th></tr></thead>
+      <tbody>${rows.map(r => `<tr><td><input data-c="k" value="${esc(r[0])}"></td><td><input data-c="s" value="${esc(r[1] || '')}"></td><td><input data-c="r" value="${esc(t.results[r[0]] || '')}" placeholder="결과"></td><td style="width:30px"><button type="button" class="btn sm" data-cdel>✕</button></td></tr>`).join('')}</tbody></table>
+      <button type="button" class="btn sm" data-cadd style="margin-top:4px">+ 항목</button></div>`;
+  };
+  openModal(`<h2>🧪 시험성적서 (COA)</h2>
+    <div class="muted" style="font-size:12.5px">시험 항목·기준은 품목마다, 결과는 로트마다 저장돼서 다음엔 그대로 나옵니다. 결과는 제조사 COA 를 보고 넣어 주세요 (빈 칸은 빈 칸으로 찍힙니다).</div>
+    ${blocks.map(tab).join('')}
+    <div class="grid2"><div><label>작성자 / 확인자</label><input id="coaBy" value="${esc(state.me.name || '')}"></div><div><label>발행일</label><input id="coaDate" type="date" value="${todayStr()}"></div></div>
+    <div class="actions"><button class="btn" data-close>닫기</button><button class="btn primary" id="coaPrint">저장하고 인쇄</button></div>`, (bg, close) => {
+    bg.firstElementChild.classList.add('wide');
+    const bindRow = tr => { $('[data-cdel]', tr).onclick = () => tr.remove(); };
+    $$('tbody tr', bg).forEach(bindRow);
+    $$('[data-cadd]', bg).forEach(b => b.onclick = () => {
+      const tb = $('tbody', b.closest('[data-ci]'));
+      tb.insertAdjacentHTML('beforeend', '<tr><td><input data-c="k"></td><td><input data-c="s"></td><td><input data-c="r" placeholder="결과"></td><td style="width:30px"><button type="button" class="btn sm" data-cdel>✕</button></td></tr>');
+      bindRow(tb.lastElementChild);
+    });
+    $$('[data-cdf]', bg).forEach(a => a.onclick = async e => {
+      e.preventDefault();
+      const res = await fetch(`/api/inventory/docs/${a.dataset.cdf}/file`, {headers: {Authorization: 'Bearer ' + state.token}});
+      if (res.ok) window.open(URL.createObjectURL(await res.blob()), '_blank');
+    });
+    $('#coaPrint', bg).onclick = async () => {
+      const w = window.open('', '_blank');
+      if (!w) { toast('팝업이 차단되었습니다. 브라우저에서 팝업을 허용해 주세요.'); return; }
+      const sheets = [];
+      for (const el of $$('[data-ci]', bg)) {
+        const x = blocks[+el.dataset.ci];
+        const rows = $$('tbody tr', el).map(tr => [$('[data-c="k"]', tr).value.trim(), $('[data-c="s"]', tr).value.trim(), $('[data-c="r"]', tr).value.trim()]).filter(r => r[0]);
+        const results = Object.fromEntries(rows.map(r => [r[0], r[2]]));
+        await api('/api/coa-template', {method: 'POST', body: {name: x.pname, lot: x.lot_no, rows: rows.map(r => [r[0], r[1]]), results}}).catch(() => {});
+        sheets.push({x, rows});
+      }
+      const by = $('#coaBy', bg).value.trim(), dt = $('#coaDate', bg).value;
+      const info = (k, v) => `<tr><th>${k}</th><td>${esc(v || '')}</td></tr>`;
+      w.document.write(`<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>COA ${esc(sheets.map(s => s.x.pname).join(', '))}</title>
+      <style>
+        @page{size:A4;margin:15mm 16mm}
+        body{font-family:Arial,"Malgun Gothic","Apple SD Gothic Neo",sans-serif;color:#111;font-size:11pt;margin:0}
+        .sheet{page-break-after:always;max-width:178mm;margin:0 auto}
+        .sheet:last-child{page-break-after:auto}
+        .hd{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:0.6mm solid #000;padding-bottom:3mm}
+        .hd .co{font-size:15pt;font-weight:800}
+        .hd small{font-size:8.5pt;color:#333;display:block;text-align:right;line-height:1.5}
+        h1{text-align:center;font-size:18pt;letter-spacing:1px;margin:9mm 0 1mm}
+        .sub{text-align:center;font-size:10pt;color:#333;margin-bottom:7mm}
+        table{width:100%;border-collapse:collapse}
+        .info th,.info td{border:0.25mm solid #444;padding:2mm 3mm;text-align:left;font-size:10pt}
+        .info th{background:#f2f2f2;width:32%}
+        .res{margin-top:7mm}
+        .res th,.res td{border:0.25mm solid #444;padding:2.2mm 3mm;font-size:10pt}
+        .res th{background:#f2f2f2}
+        .res td.r{text-align:center}
+        .ft{margin-top:10mm;font-size:10pt;line-height:1.8}
+        .sign{margin-top:12mm;display:flex;justify-content:flex-end;gap:12mm;font-size:10pt}
+        @media screen{body{background:#eee;padding:20px}.sheet{background:#fff;padding:15mm;margin-bottom:16px;box-shadow:0 2px 8px rgba(0,0,0,.2)}}
+      </style></head><body>
+      ${sheets.map(({x, rows}) => `<div class="sheet">
+        <div class="hd"><div class="co">${esc(co.company_name || '')}</div><small>${esc(co.address || '')}<br>${esc([co.phone && 'TEL ' + co.phone, co.fax && 'FAX ' + co.fax].filter(Boolean).join(' · '))}</small></div>
+        <h1>CERTIFICATE OF ANALYSIS</h1><div class="sub">시 험 성 적 서</div>
+        <table class="info">${info('Product Name (제품명)', x.pname)}${info('CAS No.', x.cas)}${info('Lot No.', x.lot_no)}${info('Manufacturing Date (제조일)', x.mfg)}${info('Expiry Date (유통기한)', x.exp)}${info('Quantity (수량)', x.net && x.copies ? `${x.net} × ${x.copies}` : `${x.it.qty ?? ''}${x.it.unit || ''}`)}${info('Country of Origin (원산지)', x.origin)}${cust ? info('Customer (납품처)', cust) : ''}</table>
+        <table class="res"><thead><tr><th style="width:36%">Test Items (시험 항목)</th><th>Specification (기준)</th><th style="width:22%">Result (결과)</th></tr></thead>
+          <tbody>${rows.map(r => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td class="r">${esc(r[2])}</td></tr>`).join('')}</tbody></table>
+        <div class="ft">Conclusion (판정): ${rows.length && rows.every(r => r[2]) ? 'Conforms to specification (적합)' : ''}<br>Storage (보관): ${esc($('#lbStore')?.value || '')}</div>
+        <div class="sign"><span>Date (발행일): ${esc(dt)}</span><span>Approved by (확인): ${esc(by)}</span></div>
+      </div>`).join('')}
+      <script>setTimeout(()=>print(),400)<\/script></body></html>`);
+      w.document.close();
+    };
+  });
 }
 
 async function renderUsers() {

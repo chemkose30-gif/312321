@@ -95,8 +95,16 @@ def _norm(page, textpage):
 
 
 def _text_in(norm, box, mode0=True) -> str:
-    ns = sorted((n for n in norm if (not mode0 or n["mode"] != 2) and _inside(n, box)), key=lambda n: n["x0"])
-    return re.sub(r"\s+", " ", "".join(n["t"] for n in ns)).strip()
+    ns = sorted((n for n in norm if (not mode0 or n["mode"] != 2) and _inside(n, box)), key=lambda n: -(n["y0"] + n["y1"]))
+    lines = []                       # 여러 줄이면 줄마다 (위에서 아래로) 왼쪽부터
+    for n in ns:
+        cy = (n["y0"] + n["y1"]) / 2
+        if lines and abs(lines[-1][0] - cy) < 2.5:
+            lines[-1][1].append(n)
+        else:
+            lines.append([cy, [n]])
+    txt = " ".join("".join(n["t"] for n in sorted(l, key=lambda n: n["x0"])) for _, l in lines)
+    return re.sub(r"\s+", " ", txt).strip()
 
 
 def _anchors(norm) -> list:
@@ -140,7 +148,9 @@ def decl_items(page) -> list:
         name = _FOR_TAIL.sub("", trade).strip() or _FOR_TAIL.sub("", item).strip()
         blob = " ".join([trade, spec])
         use = "식향" if _USE_FOOD.search(blob) else "향장" if _USE_COS.search(blob) else ""
-        out.append({"no": no.group(1) if no else str(i + 1), "name": name, "use": use, "span": (a + 12, low)})
+        blob = _text_in(norm, (0, low, 600, a + 12), mode0=True)     # 이 품목 칸의 값 전부 (CAS·Lot 찾기용)
+        out.append({"no": no.group(1) if no else str(i + 1), "name": name, "use": use, "span": (a + 12, low),
+                    "spec": spec, "blob": blob})
     return out
 
 
@@ -149,6 +159,15 @@ def conf_name(page) -> str:
     _, norm = _norm(page, tp)
     tp.close()
     return _text_in(norm, (178, 518, 352, 548))
+
+
+def conf_info(page) -> dict:
+    """확인증 한 쪽: 제품명·B/L·쪽 글자 전부."""
+    tp = page.get_textpage()
+    _, norm = _norm(page, tp)
+    tp.close()
+    return {"name": _text_in(norm, (178, 518, 352, 548)), "bl": _text_in(norm, (420, 455, 545, 471)),
+            "blob": _text_in(norm, (0, 0, 600, 842))}
 
 
 def mask_boxes(page, textpage, kind: str, mask: bool = True, hide_spans=()) -> list:
