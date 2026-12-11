@@ -1650,7 +1650,7 @@ async function openOrderDocs(mid) {
     </details>
     <div class="actions" style="flex-wrap:wrap;gap:6px">
       <button class="btn" data-close>닫기</button><span class="spacer"></span>
-      <button class="btn" id="odSt">📄 거래명세서</button>
+      <button class="btn" id="odSt" title="거래명세서를 열어 고치고 저장 (📁 납품서류에 넣기는 이 내용으로 자동으로 만들어 넣음)">📄 거래명세서</button>
       <button class="btn" id="odCustoms">🛃 필증·확인증</button>
       <button class="btn" id="odCoa">🧪 시험성적서(COA)</button>
       <button class="btn" id="odDeliv" title="사무실 PC 가 납품서류 안 거래처 폴더에 '날짜 품목 중량' 폴더를 만들어 필증·확인증·COA 와 폼텍 라벨(.dgz)을 넣음">📁 납품서류에 넣기</button>
@@ -1758,7 +1758,8 @@ async function openOrderDocs(mid) {
       if (dt < new Date(y, t.getMonth(), t.getDate() - 60)) dt = new Date(y + 1, +m[1] - 1, +m[2]);
       return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
     };
-    $('#odSt', bg).onclick = () => {
+    // 이 발주로 거래명세서 내용 (일자 = 납기일)
+    const stTpl = () => {
       const b = blocks(), cust = $('#odCust', bg).value.trim();
       const same = cust === c.name;
       const tpl = {doc_type: 'statement', customer_name: cust, quote_date: dueDate(), status: 'sent', vat_mode: (same && c.vat_mode) || 'separate',
@@ -1767,8 +1768,9 @@ async function openOrderDocs(mid) {
         items: b.map(x => ({cas_no: x.cas, name: x.sname || x.pname, prod_cd: x.it.prod?.code || '', spec: x.spec, unit: x.unit,
           qty: x.it.qty, unit_price: x.price, origin: x.origin, note: x.lot_no ? 'Lot ' + x.lot_no : ''}))};
       if (same) ['cust_cd', 'customer_contact', 'customer_phone', 'customer_email', 'customer_biz_no', 'customer_ceo', 'customer_address', 'customer_fax'].forEach(k => tpl[k] = c[k] || '');
-      openQuoteForm(null, null, tpl, 'statement');
+      return tpl;
     };
+    $('#odSt', bg).onclick = () => openQuoteForm(null, null, stTpl(), 'statement');
     $('#odCustoms', bg).onclick = async () => {
       const picks = [], files = [];
       blocks().forEach(x => { if (x.decl) picks.push({...x.decl}); if (x.conf) picks.push({...x.conf}); files.push(...x.files); });
@@ -1796,19 +1798,20 @@ async function openOrderDocs(mid) {
       openModal(`<h2>📁 납품서류에 넣기</h2>
         <label>거래처 폴더 <small class="muted">(납품서류 안 — 이름이 조금 달라도 비슷한 폴더를 찾아 넣음, 없으면 새로 만듦)</small></label><input id="dvCust" value="${esc($('#odCust', bg).value.trim())}">
         <label>새 폴더 이름</label><input id="dvFolder" value="${esc(folder)}">
-        <label>📄 거래명세서 PDF <small class="muted">(TeamHub 에 저장한 이 거래처 거래명세서 — 먼저 '📄 거래명세서' 로 만들어 저장)</small></label>
-        <select id="dvSt"><option value="">불러오는 중…</option></select>
+        <label>📄 거래명세서 PDF <small class="muted">(이 발주 내용·단가로 납기일 ${esc(dueDate())} 거래명세서를 TeamHub 에 저장하고 PDF 로 넣음 — 이미 만든 게 있으면 그걸 골라도 됨)</small></label>
+        <select id="dvSt"><option value="new">🆕 이 발주로 새로 만들기 (${esc(dueDate())})</option></select>
         <div class="muted" style="font-size:12.5px;margin-top:8px;line-height:1.7">${b.map(x => `<b>${esc(nm(x))}</b> — 서류 ${x.files.length + (x.decl ? 1 : 0) + (x.conf ? 1 : 0)}개${x.copies > 0 ? ` · 🏷 라벨 (Lot ${esc(x.lot_no || '—')} · 제조일 ${esc(x.mfg || '—')} · ${esc(x.net || '—')})` : ' · 라벨 없음 (장수 0)'}`).join('<br>')}
           <br>라벨은 납품서류에 있는 <b>같은 품목의 가장 최근 라벨</b>을 양식으로 값만 바꿔 만듭니다. 처음 나가는 품목은 디자인프로로 직접 만들어 주세요.</div>
         <div id="dvStat" style="font-size:13px;margin-top:8px;white-space:pre-wrap"></div>
         <div class="actions"><button class="btn" data-close>닫기</button><span class="spacer"></span><button class="btn primary" id="dvGo">넣기</button></div>`, (bg2) => {
         const cust0 = $('#dvCust', bg2).value.trim();
         api(`/api/quotes?doc_type=statement&size=10&q=${encodeURIComponent(cust0)}`).then(r => {
-          const wk = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
           const xs = (r.items || []).filter(x => x.customer_name === cust0 || !cust0);
-          $('#dvSt', bg2).innerHTML = xs.map((x, k) => `<option value="${x.id}" ${k === 0 && x.quote_date >= wk ? 'selected' : ''}>${esc(x.quote_date)} · ${esc(x.quote_no)} · ${esc(x.first_item || '')}${x.item_count > 1 ? ` 외 ${x.item_count - 1}` : ''} · ${won(x.grand_total)}원</option>`).join('')
-            + `<option value="" ${xs.length && xs[0].quote_date >= wk ? '' : 'selected'}>${xs.length ? '넣지 않음' : '이 거래처 거래명세서가 없습니다 — 넣지 않음'}</option>`;
-        }).catch(() => { $('#dvSt', bg2).innerHTML = '<option value="">넣지 않음</option>'; });
+          const due = dueDate(), hit = xs.find(x => x.quote_date === due);   // 같은 납기일로 이미 만든 게 있으면 그것 (두 번 안 만들게)
+          $('#dvSt', bg2).innerHTML = `<option value="new" ${hit ? '' : 'selected'}>🆕 이 발주로 새로 만들기 (${esc(due)})</option>`
+            + xs.map(x => `<option value="${x.id}" ${hit && hit.id === x.id ? 'selected' : ''}>이미 만든 것: ${esc(x.quote_date)} · ${esc(x.quote_no)} · ${esc(x.first_item || '')}${x.item_count > 1 ? ` 외 ${x.item_count - 1}` : ''} · ${won(x.grand_total)}원</option>`).join('')
+            + '<option value="">넣지 않음</option>';
+        }).catch(() => {});
         $('#dvGo', bg2).onclick = async () => {
           const items = b.map(x => ({pname: nm(x), picks: [x.decl, x.conf].filter(Boolean), files: x.files,
             label: x.copies > 0 ? {lot: x.lot_no, mfg: x.mfg, exp: x.exp, net: x.net, importer: x.imp} : null}));
@@ -1816,9 +1819,17 @@ async function openOrderDocs(mid) {
           let r;
           const extra = [];
           try {
-            if ($('#dvSt', bg2).value) {
+            let sid = $('#dvSt', bg2).value;
+            if (sid === 'new') {
+              const tpl = stTpl();
+              const noPrice = tpl.items.filter(i => !(+i.unit_price > 0)).map(i => i.name);
+              if (noPrice.length) throw new Error(`단가가 비어 있습니다: ${noPrice.join(', ')} — 서류·라벨 창 품목의 '단가' 칸을 채워 주세요.`);
+              btn.textContent = '거래명세서 저장 중…';
+              sid = (await api('/api/quotes', {method: 'POST', body: tpl})).id;
+            }
+            if (sid) {
               btn.textContent = '거래명세서 PDF 만드는 중…';
-              const sp = await statementPdf(+$('#dvSt', bg2).value);
+              const sp = await statementPdf(+sid);
               const short = (sp.co.company_name || '').replace(/주식회사|\(주\)|㈜/g, '').trim();
               extra.push({name: `${(sp.q.quote_date || todayStr()).slice(2).replace(/-/g, '')} ${sp.q.customer_name} 거래명세서${short ? `(${short})` : ''}.pdf`, b64: sp.b64});
             }
