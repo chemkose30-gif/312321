@@ -1564,7 +1564,8 @@ async function openOrderDocs(mid) {
     const copies = qn && pn && pn > 0 ? Math.max(1, Math.ceil(qn / pn)) : 1;
     return `<div class="card" data-i="${i}" style="margin:10px 0;padding:12px;box-shadow:none;border:1px solid var(--line)">
       <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center"><b style="font-size:15px">${i + 1}. ${esc(it.name)}</b> <span>${it.qty ?? ''}${esc(it.unit || '')}</span>
-        ${it.use ? `<span class="tag">${esc(it.use)}</span>` : ''}</div>
+        ${it.use ? `<span class="tag">${esc(it.use)}</span>` : ''}
+        ${it.hint ? `<span class="tag" title="주문에 적힌 통관일자">🛃 통관 ${esc(it.hint)}</span>${it.lots.some(x => x.hint_hit) ? '' : ' <small class="down">— 이 통관일(±2일) 로트가 재고에 없습니다</small>'}` : ''}</div>
       <label>재고 로트 ${it.lots.length ? `<small class="muted">(재고 있는 것 · 먼저 들어온 것부터)</small>` : '<small class="down">— 재고에서 이 품목을 못 찾았습니다. 아래 칸에 직접 넣어 주세요.</small>'}</label>
       <select data-f="lot">${it.lots.map((x, j) => `<option value="${j}">${esc(lotTxt(x))}</option>`).join('')}<option value="-1">직접 입력</option></select>
       <div class="grid2" style="grid-template-columns:repeat(4,1fr)">
@@ -1586,10 +1587,20 @@ async function openOrderDocs(mid) {
         <div><label>🛃 수입신고확인증 ${it.conf.length ? '' : '<small class="muted">— 못 찾음</small>'}</label><select data-f="conf">${it.conf.map(x => `<option value='${esc(docVal(x))}'>${esc(docTxt(x))}</option>`).join('')}<option value="">넣지 않음</option></select></div>
       </div>
       <div><label>📁 통관서류 폴더 ${it.cases.length ? '<small class="muted">(폴더 이름 괄호 속 품목으로 찾음 — 안에 있는 필증·확인증·COA 를 그대로 보냄)</small>' : '<small class="muted">— 이름이 맞는 폴더 없음</small>'}</label>
-        <select data-f="case">${it.cases.map((x, j) => `<option value="${j}">${esc(x.supplier)} / ${esc(x.folder)}</option>`).join('')}<option value="-1">쓰지 않음</option></select>
+        <select data-f="case">${it.cases.map((x, j) => `<option value="${j}">${esc(x.date)} · ${esc(x.supplier)} / ${esc(x.folder)}</option>`).join('')}<option value="-1">쓰지 않음</option></select>
+        <div data-f="cnote" class="muted" style="font-size:12px"></div>
         <div data-f="cfiles" style="font-size:12.5px;margin-top:4px;display:flex;flex-wrap:wrap;gap:4px 14px"></div></div>
       <div data-f="ldocs" class="muted" style="font-size:12px;margin-top:6px"></div>
     </div>`;
+  };
+  // 나가는 로트의 통관일에 가장 가까운 건 폴더 (최근 건이 아니라 실제 출고 로트 기준) — ±45일 안에 없으면 -1
+  const caseForLot = (it, lot) => {
+    // 주문에 통관일자를 적었으면 그 날짜가 우선, 아니면 고른 로트의 통관일
+    const t = (lot && lot.hint_hit === false && it.hint) ? Date.parse(it.hint) : lot ? Date.parse(lot.customs_date) : it.hint ? Date.parse(it.hint) : 0;
+    if (!t) return {j: -1, dd: null};
+    let j = -1, best = 1e9;
+    it.cases.forEach((x, k) => { const dd = Math.abs(Date.parse(x.date) - t) / 864e5; if (dd < best) { best = dd; j = k; } });
+    return best <= 45 ? {j, dd: Math.round(best)} : {j: -1, dd: null};
   };
   const CF_ICON = {decl: '🛃', conf: '🛃', coa: '🧪', msds: '⚠', photo: '📷', other: '📎'};
   // 폴더 안 파일 중 기본으로 고를 것: 필증(식/향 중 주문 용도에 맞는 것) · 확인증 · COA
@@ -1668,8 +1679,19 @@ async function openOrderDocs(mid) {
         if (res.ok) window.open(URL.createObjectURL(await res.blob()), '_blank'); else toast('파일을 못 열었습니다.');
       });
     };
+    const pickCase = el => {
+      const it = d.items[+el.dataset.i], li = +$('[data-f="lot"]', el).value, lot = li >= 0 ? it.lots[li] : null;
+      if (!it.cases.length) return;
+      const {j, dd} = caseForLot(it, lot);
+      $('[data-f="case"]', el).value = String(j >= 0 ? j : (lot || it.hint) ? -1 : 0);
+      const base = it.hint && !(lot && lot.hint_hit) ? `주문에 적힌 통관일 ${esc(it.hint)}` : lot ? `고른 로트 통관일 ${esc(lot.customs_date)}` : '';
+      $('[data-f="cnote"]', el).innerHTML = j >= 0 ? `${base} 에 맞는 건 폴더${dd ? ` (${dd}일 차이)` : ''}`
+        : (lot || it.hint) ? `<span class="down">${base || '고른 로트(통관일 없음)'} 에 맞는 건 폴더를 못 찾았습니다 — 목록에서 직접 골라 주세요.</span>`
+        : '로트를 직접 입력 중 — 맞는 건 폴더를 골라 주세요.';
+    };
     $$('[data-i]', bg).forEach(el => {
       showLotDocs(el);
+      pickCase(el);
       showCase(el, true);
       $('[data-f="case"]', el).onchange = () => showCase(el, false);
       $('[data-f="lot"]', el).onchange = () => {
@@ -1683,6 +1705,7 @@ async function openOrderDocs(mid) {
         const hit = it.decl.findIndex(x => x.lot_id === l.id);
         if (hit >= 0) $('[data-f="decl"]', el).selectedIndex = hit;
         showLotDocs(el);
+        pickCase(el); showCase(el, true);
       };
     });
     const layout = () => {

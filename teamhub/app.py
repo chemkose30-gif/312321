@@ -9781,23 +9781,50 @@ def _case_file_kind(name: str) -> str:
     return "other"
 
 
-def _case_score(name: str, cs: dict, lots: list) -> float:
-    """주문 품목 ↔ 건 폴더: 괄호 안 품목 이름이 비슷한 정도 + 로트 통관일과 폴더 날짜가 가까우면 조금 더."""
+_HINT_DATE = re.compile(r"(?<![\d.\-/])(?:(\d{2})(\d{2})(\d{2})|(20\d{2}|\d{2})[./\-](\d{1,2})[./\-](\d{1,2}))(?![\d.\-/])")
+
+
+def _customs_hint(name: str, text: str, single: bool = True) -> tuple:
+    """주문에 적힌 통관일자: 'Benzaldehyde (Vidara) 250326 식향' 의 250326, 또는 그 품목 줄 / '통관' 이 있는 줄의 날짜.
+    납기·도착 날짜는 빼고. → (날짜 'YYYY-MM-DD' 또는 '', 날짜를 뺀 품목명)"""
+    def find(s):
+        for m in _HINT_DATE.finditer(s or ""):
+            y, mo, d = (m[1], m[2], m[3]) if m[1] else (m[4], m[5], m[6])
+            y = int(y) + (2000 if len(y) == 2 else 0)
+            try:
+                return datetime(y, int(mo), int(d)).strftime("%Y-%m-%d"), m
+            except ValueError:
+                continue
+        return "", None
+    hint, m = find(name)
+    clean = (name[:m.start()] + name[m.end():]) if m else name
+    clean = re.sub(r"\s{2,}", " ", clean).strip()
+    if hint:
+        return hint, clean
+    core = _nm(clean)
+    for line in (text or "").splitlines():
+        if re.search(r"납기|도착|배송|까지|입고\s*예정", line):
+            continue
+        mine = core and len(core) >= 3 and core[:12] in _nm(line)        # 이 품목 줄
+        if mine or ("통관" in line and single):                            # 품목이 하나면 '통관 …' 줄도
+            h, _ = find(line)
+            if h:
+                return h, clean
+    return "", clean
+
+
+def _days_apart(a: str, b: str) -> int:
+    try:
+        return abs((datetime.strptime(a[:10], "%Y-%m-%d") - datetime.strptime(b[:10], "%Y-%m-%d")).days)
+    except (TypeError, ValueError):
+        return 9999
+
+
+def _case_score(name: str, cs: dict) -> float:
+    """주문 품목 ↔ 건 폴더: 괄호 안 품목 이름이 비슷한 정도 (어느 건인지는 화면에서 고른 로트의 통관일로 정함)."""
     segs = [re.sub(r"\b\d+(?:\.\d+)?\s*(kg|g|l|ml|드럼|통|ea)\b.*$", "", x, flags=re.I).strip()
             for x in re.split(r"[,+]", cs["items"])]
-    best = max((_name_sim(name, x) for x in segs if x), default=0.0)
-    if best < 0.55:
-        return 0.0
-    for l in lots[:4]:
-        try:
-            dd = abs((datetime.strptime(l["customs_date"], "%Y-%m-%d") - datetime.strptime(cs["date"], "%Y-%m-%d")).days)
-        except (TypeError, ValueError):
-            continue
-        if dd <= 30:
-            return best + 0.3 - dd / 100
-    return best
-
-
+    return max((_name_sim(name, x) for x in segs if x), default=0.0)
 
 
 def _prepare_order(c, order: dict, text: str) -> dict:
@@ -9841,6 +9868,7 @@ def _prepare_order(c, order: dict, text: str) -> dict:
     out_items = []
     for it in order.get("items") or []:
         name = re.sub(r"\s*(식향|향장)\s*", " ", (it.get("name") or "")).strip()
+        hint, name = _customs_hint(name, text, len(order.get("items") or []) == 1)
         use = _use_of(it.get("name") or "") or _use_of(text if len(order.get("items") or []) == 1 else "")
         # 재고 로트: 이름이 비슷한 것 → 재고 있는 것 먼저, 오래된(먼저 들어온) 것부터
         cands = []
@@ -9851,12 +9879,15 @@ def _prepare_order(c, order: dict, text: str) -> dict:
         if cands:
             top = max(s for s, _ in cands)
             cands = [(s, l) for s, l in cands if s >= top - 0.15]
-        cands.sort(key=lambda x: (-(1 if (x[1]["stock_qty"] or 0) > 0 else 0), x[1]["customs_date"] or "9999", x[1]["expiry"] or "9999"))
+        # 주문에 통관일자를 적었으면 그 날짜(±2일) 로트가 맨 앞 — 그다음 재고 있는 것 · 먼저 들어온 것
+        cands.sort(key=lambda x: (0 if hint and _days_apart(hint, x[1]["customs_date"]) <= COST_DATE_TOL else 1,
+                                  -(1 if (x[1]["stock_qty"] or 0) > 0 else 0), x[1]["customs_date"] or "9999", x[1]["expiry"] or "9999"))
         lots = []
         for s, l in cands[:12]:
             l = dict(l)
             l["key"] = lot_key(l)
             l["score"] = round(s, 2)
+            l["hint_hit"] = bool(hint) and _days_apart(hint, l["customs_date"]) <= COST_DATE_TOL
             l["docs"] = [dict(d) for d in c.execute("SELECT id, kind, doc_date, new_expiry, filename FROM lot_docs WHERE lot_key = ? ORDER BY id DESC",
                                                     (l["key"],))]
             lots.append(l)
@@ -9907,6 +9938,8 @@ def _prepare_order(c, order: dict, text: str) -> dict:
                         lot_hit = lot_hit or lid
                 if use and x["use"]:
                     s += 1 if x["use"] == use else -1.5
+                if hint and s >= 1.6:          # 적어 준 통관일자와 신고일이 가까우면 확실히 위로, 멀면 아래로
+                    s += 4 if _days_apart(hint, d["dated"]) <= 7 else -1
                 if s >= 1.6:
                     decl.append({"src": d["src"], "sid": d["sid"], "page": x["page"], "no": x["no"], "name": x["name"], "use": x["use"],
                                  "filename": d["filename"], "dated": d["dated"], "lot_id": lot_hit, "score": round(s, 2),
@@ -9927,16 +9960,19 @@ def _prepare_order(c, order: dict, text: str) -> dict:
                 bl = _flat(x.get("bl"))
                 if len(bl) >= 6 and any(bl in decl_texts.get(k, "") for k in top_decl):
                     s += 3
+                if hint and s >= 1.6:
+                    s += 2 if _days_apart(hint, d["dated"]) <= 10 else -1
                 if s >= 1.6:
                     conf.append({"src": d["src"], "sid": d["sid"], "page": x["page"], "no": "", "name": x["name"], "use": "",
                                  "filename": d["filename"], "dated": d["dated"], "score": round(s, 2)})
         conf.sort(key=lambda x: -x["score"])
         # 통관서류 건 폴더 (폴더 이름 괄호에 품목이 적혀 있음) — 그 안에 이미 만들어 둔 필증·확인증·COA 그림이 있으면 그대로 씀
-        cf = [(round(_case_score(name, cs, lots), 2), cs) for cs in cases]
-        cf.sort(key=lambda x: (x[0], x[1]["date"]), reverse=True)        # 점수 → 최근 건 순
-        top = cf[0][0] if cf else 0
-        cf = [dict(cs, score=sc) for sc, cs in cf if sc >= 0.55 and sc >= top - 0.25][:5]   # 1등보다 한참 낮은 비슷한 이름(Lauric↔Capric)은 뺌
-        out_items.append({"name": name, "qty": it.get("qty"), "unit": it.get("unit") or "kg", "use": use, "cas": cas,
+        cf = [(round(_case_score(name, cs), 2), cs) for cs in cases]
+        top = max((x[0] for x in cf), default=0)
+        cf = [dict(cs, score=sc) for sc, cs in cf if sc >= 0.55 and sc >= top - 0.25]   # 1등보다 한참 낮은 비슷한 이름(Lauric↔Capric)은 뺌
+        cf.sort(key=lambda x: x["date"], reverse=True)
+        cf = cf[:40]
+        out_items.append({"name": name, "qty": it.get("qty"), "unit": it.get("unit") or "kg", "use": use, "cas": cas, "hint": hint,
                           "lots": lots, "prev": prev, "prod": prod, "decl": decl, "conf": conf[:6], "cases": cf})
     company = {k: get_setting(c, "company_" + k) for k in COMPANY_KEYS}
     n_docs = {k: sum(1 for d in docs if d["kind"] == k) for k in ("decl", "conf")}
