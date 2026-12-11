@@ -2975,7 +2975,7 @@ $jobs = @(
   @{ Name = "매입매출장"; Dir = "${(ledDir || '').replace(/"/g, '')}"; Url = "${host}/api/ledger/upload";    Ext = @('.xls', '.xlsx', '.xlsm'); Like = '*'; Depth = 2; All = $true },
   @{ Name = "인바운딩";   Dir = "${(inbDir || '').replace(/"/g, '')}"; Url = "${host}/api/inbound/upload";   Ext = @('.xlsx', '.xlsm'); Like = '*Inbound*'; Depth = 0 },
   @{ Name = "원가계산서"; Dir = "${(costDir || '').replace(/"/g, '')}"; Url = "${host}/api/costs/upload";     Ext = @('.xls', '.xlsx'); Like = '*'; Depth = 8; All = $true; Top = 400; Known = "${host}/api/costs/known" },
-  @{ Name = "정산서";     Dir = "${(settleDir || '').replace(/"/g, '')}"; Url = "${host}/api/settlements/upload"; Ext = @('.pdf'); Like = '*'; Depth = 3; All = $true; Top = 40; Known = "${host}/api/settlements/known" },
+  @{ Name = "정산서";     Dir = "${(settleDir || '').replace(/"/g, '')}"; Url = "${host}/api/settlements/upload"; Ext = @('.pdf'); Like = '*'; Depth = 3; All = $true; Top = 1000; RelName = $true; Known = "${host}/api/settlements/known" },
   @{ Name = "수입관리대장"; Dir = "${(impTplDir || '').replace(/"/g, '')}"; Url = "${host}/api/import-ledger/template"; Ext = @('.xlsx', '.xlsm'); Like = '*수입관리대장*'; NotLike = '*팀허브채움*'; Depth = 0 },
   @{ Name = "매출관리대장"; Dir = "${(salesPath || '').replace(/"/g, '')}"; Url = "${host}/api/sales-ledger/template"; Ext = @('.xlsx', '.xlsm'); Like = '*매출*'; NotLike = '*팀허브채움*'; Depth = 0 },
   @{ Name = "통관서류";   Dir = "${(impDocDir || '').replace(/"/g, '')}"; Url = "${host}/api/import-ledger/docs/upload"; Ext = @('.pdf', '.jpg', '.jpeg', '.png', '.zip'); Like = '*'; Depth = 12; All = $true; Top = 150; MaxAge = 400; RelName = $true; Known = "${host}/api/import-ledger/docs/known" }
@@ -3011,7 +3011,8 @@ function Pull-Costs {
     if (-not $x.id) { continue }
     $name = [uri]::UnescapeDataString($x.name_enc)
     $dir = if ($x.dest -eq 'import') { $impTplDir } elseif ($x.dest -eq 'sales') { $salesDir } else { $costDir }   # 수입관리대장·매출관리대장은 그 폴더로
-    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { Say "[파일 받기] 폴더를 찾을 수 없습니다: $dir ($name)"; continue }
+    if (-not $dir) { continue }   # 그 폴더를 안 정했으면 조용히 넘김 (매출관리대장 칸이 비어 있는 경우 등)
+    if (-not (Test-Path -LiteralPath $dir)) { Say "[파일 받기] 폴더를 찾을 수 없습니다: $dir ($name)"; continue }
     $target = Join-Path $dir $name
     if ($x.base_sha -and (Test-Path -LiteralPath $target)) {   # 원본에 덮어쓰기: 서버가 채운 그 원본 그대로일 때만, 백업 남기고
       $cur = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLower()
@@ -3124,6 +3125,7 @@ if ($Kakao) { Kakao-Watch; exit }
 function Get-FileDate($name) {
   if ($name -match '(20\\d{2})[.\\-_ ]?(\\d{1,2})[.\\-_ ]?(\\d{1,2})(?!\\d)') { return '{0}{1:D2}{2:D2}' -f [int]$Matches[1], [int]$Matches[2], [int]$Matches[3] }
   if ($name -match '(?<!\\d)(\\d{2})(\\d{2})(\\d{2})(?!\\d)') { return '20{0}{1}{2}' -f $Matches[1], $Matches[2], $Matches[3] }
+  if ($name -match '(?<![\\d-])(\\d{1,2})-(\\d{1,2})(?![\\d-])' -and [int]$Matches[1] -le 12) { return '{0}{1:D2}{2:D2}' -f (Get-Date).Year, [int]$Matches[1], [int]$Matches[2] }   # '정산-이알씨-공급사 11-16'
   return '00000000'
 }
 Pull-Costs
@@ -3138,7 +3140,8 @@ foreach ($job in $jobs) {
   } else {
   $known = @()
   if ($job.Known) {   # 이미 올라간 파일은 빼고 새 파일만 (정산서처럼 파일이 계속 쌓이는 폴더)
-    try { $known = @(Invoke-RestMethod -Uri $job.Known -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 60) | ForEach-Object { [uri]::UnescapeDataString($_) } } catch { Say "[$($job.Name)] 목록 확인 실패: $($_.Exception.Message)" }
+    # PowerShell 5 는 JSON 배열을 통째로 한 덩어리로 넘겨서, 하나씩 풀어서 읽음 (예전엔 목록이 한 줄로 붙어 '이미 있음' 이 안 먹었음)
+    try { $resp = Invoke-RestMethod -Uri $job.Known -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 60; $known = @(foreach ($x in @($resp)) { foreach ($y in @($x)) { [uri]::UnescapeDataString([string]$y) } }); Say "[$($job.Name)] TeamHub 에 이미 $($known.Count)개" } catch { Say "[$($job.Name)] 목록 확인 실패: $($_.Exception.Message)" }
   }
   $top = if ($job.Top) { $job.Top } else { 5 }
   $files = Get-ChildItem -LiteralPath $job.Dir -File -Recurse -Depth $job.Depth -ErrorAction SilentlyContinue |

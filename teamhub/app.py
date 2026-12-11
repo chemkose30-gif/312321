@@ -4184,10 +4184,22 @@ SETTLE_DIR = Path(os.getenv("TEAMHUB_SETTLE_DIR", str(Path(DB_PATH).parent / "se
 
 def _settle_meta(filename: str) -> tuple:
     """'260901_Sunlong_정산서.pdf' → ('2026-09-01', 'Sunlong')."""
-    stem = re.sub(r"\.\w+$", "", filename)
+    stem = re.sub(r"\.\w+$", "", filename.split("/")[-1])
     m = re.match(r"^\D*(\d{2})(\d{2})(\d{2})(?!\d)[\s_\-.]*([^_\-\s(]+)?", stem)
     if m and 1 <= int(m[2]) <= 12:
         return f"20{m[1]}-{m[2]}-{m[3]}", (m[4] or "").strip()
+    # '정산-이알씨-Sunlong 11-16' · '청구서-켐코스-LYS 3-5' (연도 없음 → 올해, 앞날이면 작년)
+    m = re.match(r"^(?:정산서?|청구서?)[\s_\-]+(?:이알씨|켐코스|ERC|CKS)?[\s_\-]*(.+?)[\s_\-]+(\d{1,2})[-.](\d{1,2})(?!\d)", stem, re.I)
+    if m and 1 <= int(m[2]) <= 12 and 1 <= int(m[3]) <= 31:
+        t = date.today()
+        try:
+            d = date(t.year, int(m[2]), int(m[3]))
+        except ValueError:
+            d = None
+        if d:
+            if d > t + timedelta(days=7):
+                d = d.replace(year=t.year - 1)
+            return d.isoformat(), m[1].strip()
     d = file_date(filename)
     return d or "", ""
 
@@ -4195,7 +4207,8 @@ def _settle_meta(filename: str) -> tuple:
 @app.post("/api/settlements/upload")
 async def settlements_upload(file: UploadFile = File(...), user: dict = Depends(upload_user), x_file_name: str = Header(default="")):
     data = await file.read()
-    filename = (urllib.parse.unquote(x_file_name) if x_file_name else (file.filename or "")).split("/")[-1].split("\\")[-1]
+    # PC 가 폴더 안 위치까지(예: 'ERC_정산서/250325_Vidara 청구서.pdf') 보냄 — 폴더가 달라 이름이 같은 파일도 따로
+    filename = (urllib.parse.unquote(x_file_name) if x_file_name else (file.filename or "")).replace("\\", "/").strip("/")
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(400, "PDF 파일만 올릴 수 있습니다.")
     if len(data) > 30 * 1024 * 1024:
@@ -4204,6 +4217,12 @@ async def settlements_upload(file: UploadFile = File(...), user: dict = Depends(
     SETTLE_DIR.mkdir(parents=True, exist_ok=True)
     with db() as c:
         row = c.execute("SELECT id, size FROM settlements WHERE filename = ?", (filename,)).fetchone()
+        base = filename.split("/")[-1]
+        if not row and base != filename:   # 예전엔 이름만 저장 → 같은 크기면 같은 파일: 이름만 위치 붙은 것으로 바꿈
+            old = c.execute("SELECT id, size FROM settlements WHERE filename = ? AND size = ?", (base, len(data))).fetchone()
+            if old:
+                c.execute("UPDATE settlements SET filename = ? WHERE id = ?", (filename, old["id"]))
+                return {"ok": True, "skipped": "이미 있음", "id": old["id"]}
         if row and row["size"] == len(data):
             return {"ok": True, "skipped": "이미 있음", "id": row["id"]}
         if row:
