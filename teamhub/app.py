@@ -10276,6 +10276,16 @@ async def delivery_create(body: dict, user: dict = Depends(current_user)):
         lb = it.get("label")
         if lb and pname:
             labels.append({"pname": pname, "hint": str(it.get("hint") or pname), "new": {k: str(lb.get(k) or "").strip() for k in ("lot", "mfg", "exp", "net", "importer")}})
+    import base64
+    for x in (body.get("extra") or [])[:5]:            # 화면에서 만든 거래명세서 PDF 등
+        try:
+            b = base64.b64decode(str(x.get("b64") or ""), validate=True)
+        except ValueError:
+            continue
+        nm = pdf_mask.safe_name(str(x.get("name") or "").strip())
+        if b and len(b) <= 15 * 1024 * 1024 and nm and nm.lower() not in used:
+            used.add(nm.lower())
+            files.insert(0, (nm, b))
     if not files and not labels:
         raise HTTPException(400, "넣을 서류나 라벨이 없습니다.")
     with db() as c:

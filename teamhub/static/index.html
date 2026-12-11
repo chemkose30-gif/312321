@@ -1792,20 +1792,38 @@ async function openOrderDocs(mid) {
       openModal(`<h2>📁 납품서류에 넣기</h2>
         <label>거래처 폴더 <small class="muted">(납품서류 안 — 이름이 조금 달라도 비슷한 폴더를 찾아 넣음, 없으면 새로 만듦)</small></label><input id="dvCust" value="${esc($('#odCust', bg).value.trim())}">
         <label>새 폴더 이름</label><input id="dvFolder" value="${esc(folder)}">
+        <label>📄 거래명세서 PDF <small class="muted">(TeamHub 에 저장한 이 거래처 거래명세서 — 먼저 '📄 거래명세서' 로 만들어 저장)</small></label>
+        <select id="dvSt"><option value="">불러오는 중…</option></select>
         <div class="muted" style="font-size:12.5px;margin-top:8px;line-height:1.7">${b.map(x => `<b>${esc(nm(x))}</b> — 서류 ${x.files.length + (x.decl ? 1 : 0) + (x.conf ? 1 : 0)}개${x.copies > 0 ? ` · 🏷 라벨 (Lot ${esc(x.lot_no || '—')} · 제조일 ${esc(x.mfg || '—')} · ${esc(x.net || '—')})` : ' · 라벨 없음 (장수 0)'}`).join('<br>')}
           <br>라벨은 납품서류에 있는 <b>같은 품목의 가장 최근 라벨</b>을 양식으로 값만 바꿔 만듭니다. 처음 나가는 품목은 디자인프로로 직접 만들어 주세요.</div>
         <div id="dvStat" style="font-size:13px;margin-top:8px;white-space:pre-wrap"></div>
         <div class="actions"><button class="btn" data-close>닫기</button><span class="spacer"></span><button class="btn primary" id="dvGo">넣기</button></div>`, (bg2) => {
+        const cust0 = $('#dvCust', bg2).value.trim();
+        api(`/api/quotes?doc_type=statement&size=10&q=${encodeURIComponent(cust0)}`).then(r => {
+          const wk = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+          const xs = (r.items || []).filter(x => x.customer_name === cust0 || !cust0);
+          $('#dvSt', bg2).innerHTML = xs.map((x, k) => `<option value="${x.id}" ${k === 0 && x.quote_date >= wk ? 'selected' : ''}>${esc(x.quote_date)} · ${esc(x.quote_no)} · ${esc(x.first_item || '')}${x.item_count > 1 ? ` 외 ${x.item_count - 1}` : ''} · ${won(x.grand_total)}원</option>`).join('')
+            + `<option value="" ${xs.length && xs[0].quote_date >= wk ? '' : 'selected'}>${xs.length ? '넣지 않음' : '이 거래처 거래명세서가 없습니다 — 넣지 않음'}</option>`;
+        }).catch(() => { $('#dvSt', bg2).innerHTML = '<option value="">넣지 않음</option>'; });
         $('#dvGo', bg2).onclick = async () => {
           const items = b.map(x => ({pname: nm(x), picks: [x.decl, x.conf].filter(Boolean), files: x.files,
             label: x.copies > 0 ? {lot: x.lot_no, mfg: x.mfg, exp: x.exp, net: x.net, importer: x.imp} : null}));
           const btn = $('#dvGo', bg2); btn.disabled = true; btn.textContent = '보내는 중…';
           let r;
-          try { r = await api('/api/delivery-jobs', {method: 'POST', body: {customer: $('#dvCust', bg2).value.trim(), folder: $('#dvFolder', bg2).value.trim(), items}}); }
+          const extra = [];
+          try {
+            if ($('#dvSt', bg2).value) {
+              btn.textContent = '거래명세서 PDF 만드는 중…';
+              const sp = await statementPdf(+$('#dvSt', bg2).value);
+              const short = (sp.co.company_name || '').replace(/주식회사|\(주\)|㈜/g, '').trim();
+              extra.push({name: `${(sp.q.quote_date || todayStr()).slice(2).replace(/-/g, '')} ${sp.q.customer_name} 거래명세서${short ? `(${short})` : ''}.pdf`, b64: sp.b64});
+            }
+            r = await api('/api/delivery-jobs', {method: 'POST', body: {customer: $('#dvCust', bg2).value.trim(), folder: $('#dvFolder', bg2).value.trim(), items, extra}});
+          }
           catch (e) { toast(e.message); btn.disabled = false; btn.textContent = '넣기'; return; }
           btn.textContent = '사무실 PC 기다리는 중…';
           const st = $('#dvStat', bg2);
-          st.textContent = `서류 ${r.files}개 · 라벨 ${r.labels}개를 보냈습니다. 사무실 PC 가 1분 안에 가져가 폴더에 넣습니다…`;
+          st.textContent = `서류 ${r.files}개${extra.length ? '(거래명세서 PDF 포함)' : ''} · 라벨 ${r.labels}개를 보냈습니다. 사무실 PC 가 1분 안에 가져가 폴더에 넣습니다…`;
           for (let k = 0; k < 40 && document.body.contains(bg2); k++) {   // 최대 4분 기다림
             await new Promise(ok => setTimeout(ok, 6000));
             const j = (await api('/api/delivery-jobs').catch(() => [])).find(x => x.id === r.id);
@@ -2624,6 +2642,13 @@ async function openEcWeb() {
 async function printStatement(w, q) {
   if (!w) { toast('팝업이 차단되었습니다. 브라우저에서 팝업을 허용해 주세요.'); return; }
   const co = await api('/api/company');
+  w.document.open();
+  w.document.write(statementHtml(q, co));
+  w.document.close();
+  setTimeout(() => w.print(), 400);
+}
+
+function statementHtml(q, co) {
   const md = d => d ? `${d.slice(5, 7)}/${d.slice(8, 10)}` : '';
   const units = [...new Set(q.items.map(i => (i.unit || '').trim()).filter(Boolean))];
   const unit = units.length === 1 ? units[0] : '';
@@ -2667,8 +2692,7 @@ async function printStatement(w, q) {
       <div class="cut"></div>
     </div>`;
   };
-  w.document.open();
-  w.document.write(`<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>거래명세서 ${esc(q.quote_no)} - ${esc(q.customer_name)}</title>
+  return `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>거래명세서 ${esc(q.quote_no)} - ${esc(q.customer_name)}</title>
   <style>
     @page{size:A4;margin:10mm}
     body{font-family:"Malgun Gothic","Apple SD Gothic Neo","Nanum Gothic",sans-serif;color:#111;font-size:12px;margin:0;padding:16px}
@@ -2701,9 +2725,43 @@ async function printStatement(w, q) {
   ${pages.map((items, i) => sheet(items, i === pages.length - 1)).join('')}
   <div class="noprint"><button onclick="print()" style="font-size:15px;padding:10px 24px">🖨 인쇄 / PDF로 저장</button>
     <p style="color:#666;font-size:12px">PDF로 받으려면 인쇄 창에서 대상(프린터)을 "PDF로 저장"으로 선택하세요.</p></div>
-  </body></html>`);
-  w.document.close();
-  setTimeout(() => w.print(), 400);
+  </body></html>`;
+}
+
+function loadScriptOnce(src) {
+  if (document.querySelector(`script[src="${src}"]`)) return Promise.resolve();
+  return new Promise((ok, fail) => {
+    const el = document.createElement('script');
+    el.src = src; el.onload = ok; el.onerror = () => fail(new Error('PDF 만드는 도구를 못 불러왔습니다 (인터넷 연결 확인)'));
+    document.head.appendChild(el);
+  });
+}
+
+// 저장한 거래명세서 → PDF (인쇄 화면 그대로 그림으로 · A4) → base64
+async function statementPdf(id) {
+  await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js');
+  await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
+  const q = await api(`/api/quotes/${id}`), co = await api('/api/company');
+  const fr = document.createElement('iframe');
+  fr.style.cssText = 'position:fixed;left:-10000px;top:0;width:800px;height:1200px;border:0';
+  document.body.appendChild(fr);
+  try {
+    const doc = fr.contentDocument;
+    doc.open(); doc.write(statementHtml(q, co)); doc.close();
+    await new Promise(ok => setTimeout(ok, 500));
+    await Promise.all([...doc.images].map(im => im.complete ? 0 : new Promise(ok => { im.onload = im.onerror = ok; })));
+    const pdf = new window.jspdf.jsPDF({unit: 'mm', format: 'a4'});
+    const forms = [...doc.querySelectorAll('.form')];
+    for (let i = 0; i < forms.length; i++) {
+      const cv = await window.html2canvas(forms[i], {scale: 2, backgroundColor: '#ffffff'});
+      if (i) pdf.addPage();
+      const w = 190, h = Math.min(277, cv.height * w / cv.width);
+      pdf.addImage(cv.toDataURL('image/jpeg', 0.92), 'JPEG', 10, 10, w, h);
+    }
+    return {q, co, b64: pdf.output('datauristring').split(',')[1]};
+  } finally {
+    fr.parentNode && fr.parentNode.removeChild(fr);
+  }
 }
 
 function openStatementImport(dt = 'statement') {
