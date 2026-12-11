@@ -1565,7 +1565,9 @@ async function openOrderDocs(mid) {
     return `<div class="card" data-i="${i}" style="margin:10px 0;padding:12px;box-shadow:none;border:1px solid var(--line)">
       <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center"><b style="font-size:15px">${i + 1}. ${esc(it.name)}</b> <span>${it.qty ?? ''}${esc(it.unit || '')}</span>
         ${it.use ? `<span class="tag">${esc(it.use)}</span>` : ''}
-        ${it.hint ? `<span class="tag" title="주문에 적힌 통관일자">🛃 통관 ${esc(it.hint)}</span>${it.lots.some(x => x.hint_hit) ? '' : ' <small class="down">— 이 통관일(±2일) 로트가 재고에 없습니다</small>'}` : ''}</div>
+        <span class="spacer"></span><label style="margin:0;font-weight:400;display:flex;gap:4px;align-items:center">🛃 통관일자
+          <input data-f="hint" value="${esc(it.hint || '')}" placeholder="260306" style="width:110px" title="주문에 적힌 통관일자 — 바꾸면 로트·필증·통관 폴더를 다시 고릅니다"></label>
+        <small data-f="hnote" class="muted" style="width:100%"></small></div>
       <label>재고 로트 ${it.lots.length ? `<small class="muted">(재고 있는 것 · 먼저 들어온 것부터)</small>` : '<small class="down">— 재고에서 이 품목을 못 찾았습니다. 아래 칸에 직접 넣어 주세요.</small>'}</label>
       <select data-f="lot">${it.lots.map((x, j) => `<option value="${j}">${esc(lotTxt(x))}</option>`).join('')}<option value="-1">직접 입력</option></select>
       <div class="grid2" style="grid-template-columns:repeat(4,1fr)">
@@ -1594,6 +1596,14 @@ async function openOrderDocs(mid) {
     </div>`;
   };
   // 나가는 로트의 통관일에 가장 가까운 건 폴더 (최근 건이 아니라 실제 출고 로트 기준) — ±45일 안에 없으면 -1
+  // '260306' · '26.3.6' · '2026-03-06' → 'YYYY-MM-DD'
+  const hintDate = v => {
+    const m = String(v || '').trim().match(/^(\d{2})(\d{2})(\d{2})$/) || String(v || '').trim().match(/^(\d{2,4})\D+(\d{1,2})\D+(\d{1,2})/);
+    if (!m) return '';
+    const y = m[1].length === 2 ? '20' + m[1] : m[1];
+    return `${y}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  };
+  const dayGap = (a, b) => (a && b && Date.parse(a) && Date.parse(b)) ? Math.round(Math.abs(Date.parse(a) - Date.parse(b)) / 864e5) : 9999;
   const caseForLot = (it, lot) => {
     // 주문에 통관일자를 적었으면 그 날짜가 우선, 아니면 고른 로트의 통관일
     const t = (lot && lot.hint_hit === false && it.hint) ? Date.parse(it.hint) : lot ? Date.parse(lot.customs_date) : it.hint ? Date.parse(it.hint) : 0;
@@ -1610,7 +1620,7 @@ async function openOrderDocs(mid) {
     const n = f.name.replace(/\s/g, '');
     const tag = n.includes('(식)') || n.includes('식)') ? '식' : n.includes('(향)') || n.includes('향)') ? '향' : '';
     if (!use || !tag) return true;
-    return use.includes(tag) || (use === '향장' && tag === '향');
+    return tag === (use === '향장' ? '향' : '식');      // 식향(식품용) → (식) 필증, 향장(화장품용) → (향) 필증
   };
   const c = d.customer;
   openModal(`<h2>📄 서류·라벨 <small class="muted">${esc(d.msg.sender)} · ${esc(d.msg.sent_at)}</small></h2>
@@ -1689,11 +1699,28 @@ async function openOrderDocs(mid) {
         : (lot || it.hint) ? `<span class="down">${base || '고른 로트(통관일 없음)'} 에 맞는 건 폴더를 못 찾았습니다 — 목록에서 직접 골라 주세요.</span>`
         : '로트를 직접 입력 중 — 맞는 건 폴더를 골라 주세요.';
     };
+    const applyHint = (el, pickLot) => {
+      const it = d.items[+el.dataset.i], h = hintDate($('[data-f="hint"]', el).value);
+      it.hint = h;
+      it.lots.forEach(x => x.hint_hit = !!h && dayGap(h, x.customs_date) <= 10);
+      const note = $('[data-f="hnote"]', el);
+      if (!h) { note.innerHTML = $('[data-f="hint"]', el).value.trim() ? '<span class="down">날짜를 못 읽었습니다 (예: 260306)</span>' : ''; return; }
+      let best = -1, bd = 11;
+      it.lots.forEach((x, j) => { const g = dayGap(h, x.customs_date); if (g < bd) { bd = g; best = j; } });
+      if (pickLot && best >= 0) { $('[data-f="lot"]', el).value = String(best); $('[data-f="lot"]', el).onchange(); }
+      let dj = -1, dd = 8;
+      it.decl.forEach((x, j) => { const g = dayGap(h, x.dated); if (g < dd) { dd = g; dj = j; } });
+      if (pickLot && dj >= 0) $('[data-f="decl"]', el).selectedIndex = dj;
+      note.innerHTML = best >= 0 ? `재고 로트: 통관일 ${esc(it.lots[best].customs_date)} 것으로${bd ? ` (${bd}일 차이)` : ''}`
+        : `<span class="down">재고에 ${esc(h)} (±10일) 들어온 로트가 없습니다 — 재고 로트 통관일: ${esc(it.lots.map(x => x.customs_date || '없음').join(', ') || '로트 없음')}</span>`;
+    };
     $$('[data-i]', bg).forEach(el => {
       showLotDocs(el);
+      applyHint(el, false);
       pickCase(el);
       showCase(el, true);
       $('[data-f="case"]', el).onchange = () => showCase(el, false);
+      $('[data-f="hint"]', el).onchange = () => { applyHint(el, true); pickCase(el); showCase(el, true); };
       $('[data-f="lot"]', el).onchange = () => {
         const it = d.items[+el.dataset.i], li = +$('[data-f="lot"]', el).value, l = li >= 0 ? it.lots[li] : {};
         const set = (k, v) => { $(`[data-f="${k}"]`, el).value = v || ''; };

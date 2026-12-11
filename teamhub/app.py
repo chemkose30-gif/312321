@@ -9781,33 +9781,62 @@ def _case_file_kind(name: str) -> str:
     return "other"
 
 
-_HINT_DATE = re.compile(r"(?<![\d.\-/])(?:(\d{2})(\d{2})(\d{2})|(20\d{2}|\d{2})[./\-](\d{1,2})[./\-](\d{1,2}))(?![\d.\-/])")
+_HINT_DATE = re.compile(r"(?<![\d.\-/])(?:(\d{2})(\d{2})(\d{2})|(20\d{2}|\d{2})\s*[./\-년]\s*(\d{1,2})\s*[./\-월]\s*(\d{1,2})\s*일?)(?![\d.\-/])")
+_HINT_MD = re.compile(r"(?<![\d.\-/])(\d{1,2})\s*(?:[./]|월\s*)(\d{1,2})\s*일?(?![\d.\-/])")     # '3/26', '3.26', '3월 26일' — '통관' 옆에서만
+
+
+def _hint_find(s: str, md: bool = False):
+    """문자열에서 첫 날짜 → ('YYYY-MM-DD', match). md=True 면 연도 없는 '3/26' 도 (오늘보다 미래면 작년)."""
+    today = datetime.now()
+    for m in _HINT_DATE.finditer(s or ""):
+        y, mo, d = (m[1], m[2], m[3]) if m[1] else (m[4], m[5], m[6])
+        y = int(y) + (2000 if len(y) == 2 else 0)
+        try:
+            dt = datetime(y, int(mo), int(d))
+        except ValueError:
+            continue
+        if today.year - 6 <= dt.year <= today.year + 1:
+            return dt.strftime("%Y-%m-%d"), m
+    if md:
+        for m in _HINT_MD.finditer(s or ""):
+            try:
+                dt = datetime(today.year, int(m[1]), int(m[2]))
+            except ValueError:
+                continue
+            if dt > today:
+                dt = dt.replace(year=today.year - 1)
+            return dt.strftime("%Y-%m-%d"), m
+    return "", None
+
+
+def _name_tokens(name: str) -> list:
+    return [t for t in (_nm(x) for x in re.split(r"[\s()\[\]/,_\-]+", name or "")) if len(t) >= 3 and not t.isdigit()
+            and t not in ("acid", "oil", "extract", "natural", "식향", "향장")]
 
 
 def _customs_hint(name: str, text: str, single: bool = True) -> tuple:
-    """주문에 적힌 통관일자: 'Benzaldehyde (Vidara) 250326 식향' 의 250326, 또는 그 품목 줄 / '통관' 이 있는 줄의 날짜.
-    납기·도착 날짜는 빼고. → (날짜 'YYYY-MM-DD' 또는 '', 날짜를 뺀 품목명)"""
-    def find(s):
-        for m in _HINT_DATE.finditer(s or ""):
-            y, mo, d = (m[1], m[2], m[3]) if m[1] else (m[4], m[5], m[6])
-            y = int(y) + (2000 if len(y) == 2 else 0)
-            try:
-                return datetime(y, int(mo), int(d)).strftime("%Y-%m-%d"), m
-            except ValueError:
-                continue
-        return "", None
-    hint, m = find(name)
-    clean = (name[:m.start()] + name[m.end():]) if m else name
-    clean = re.sub(r"\s{2,}", " ", clean).strip()
+    """주문에 적힌 통관일자 → (날짜 'YYYY-MM-DD' 또는 '', 날짜를 뺀 품목명).
+    ① 품목명 안 ('Benzaldehyde (Vidara) 250326 식향') ② 그 품목이 적힌 줄 ③ '통관' 이 있는 줄 (품목이 여럿이면 품목 이름도 같이 있는 줄 먼저,
+    없으면 다른 날짜 없는 '통관' 줄) ④ 품목이 하나면 납기 줄이 아닌 곳의 YYMMDD. 납기·도착·배송 줄은 뺌."""
+    hint, m = _hint_find(name)
+    clean = re.sub(r"\s{2,}", " ", (name[:m.start()] + name[m.end():]) if m else name).strip(" -_/")
     if hint:
         return hint, clean
-    core = _nm(clean)
-    for line in (text or "").splitlines():
-        if re.search(r"납기|도착|배송|까지|입고\s*예정", line):
-            continue
-        mine = core and len(core) >= 3 and core[:12] in _nm(line)        # 이 품목 줄
-        if mine or ("통관" in line and single):                            # 품목이 하나면 '통관 …' 줄도
-            h, _ = find(line)
+    toks = _name_tokens(clean)
+    lines = [l for l in (text or "").splitlines() if l.strip() and not re.search(r"납기|도착|배송|까지|입고\s*예정|발주일|요청일", l)]
+    mine = [l for l in lines if toks and any(t in _nm(l) for t in toks)]
+    for l in mine:                                           # 이 품목 줄
+        h, _ = _hint_find(l, md="통관" in l)
+        if h:
+            return h, clean
+    customs = [l for l in lines if "통관" in l]
+    for l in [x for x in customs if x in mine] + [x for x in customs if x not in mine]:
+        h, _ = _hint_find(l, md=True)
+        if h:
+            return h, clean
+    if single:
+        for l in lines:
+            h, _ = _hint_find(l)
             if h:
                 return h, clean
     return "", clean
@@ -9880,14 +9909,15 @@ def _prepare_order(c, order: dict, text: str) -> dict:
             top = max(s for s, _ in cands)
             cands = [(s, l) for s, l in cands if s >= top - 0.15]
         # 주문에 통관일자를 적었으면 그 날짜(±2일) 로트가 맨 앞 — 그다음 재고 있는 것 · 먼저 들어온 것
-        cands.sort(key=lambda x: (0 if hint and _days_apart(hint, x[1]["customs_date"]) <= COST_DATE_TOL else 1,
+        # (재고리스트엔 통관일 대신 입고일이 적힌 것도 있어 ±10일 안에서 가장 가까운 것)
+        cands.sort(key=lambda x: (min(_days_apart(hint, x[1]["customs_date"]), 11) if hint else 0,
                                   -(1 if (x[1]["stock_qty"] or 0) > 0 else 0), x[1]["customs_date"] or "9999", x[1]["expiry"] or "9999"))
         lots = []
         for s, l in cands[:12]:
             l = dict(l)
             l["key"] = lot_key(l)
             l["score"] = round(s, 2)
-            l["hint_hit"] = bool(hint) and _days_apart(hint, l["customs_date"]) <= COST_DATE_TOL
+            l["hint_hit"] = bool(hint) and _days_apart(hint, l["customs_date"]) <= 10
             l["docs"] = [dict(d) for d in c.execute("SELECT id, kind, doc_date, new_expiry, filename FROM lot_docs WHERE lot_key = ? ORDER BY id DESC",
                                                     (l["key"],))]
             lots.append(l)
