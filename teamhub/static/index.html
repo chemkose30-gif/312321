@@ -3225,11 +3225,13 @@ foreach ($job in $jobs) {
     # PowerShell 5 는 JSON 배열을 통째로 한 덩어리로 넘겨서, 하나씩 풀어서 읽음 (예전엔 목록이 한 줄로 붙어 '이미 있음' 이 안 먹었음)
     try { $resp = Invoke-RestMethod -Uri $job.Known -Headers @{ 'X-Upload-Key' = $key } -TimeoutSec 60; $known = @(foreach ($x in @($resp)) { foreach ($y in @($x)) { [uri]::UnescapeDataString([string]$y) } }); Say "[$($job.Name)] TeamHub 에 이미 $($known.Count)개" } catch { Say "[$($job.Name)] 목록 확인 실패: $($_.Exception.Message)" }
   }
+  $knownSet = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($k in $known) { [void]$knownSet.Add($k) }   # 몇천 개라도 빨리 비교
   $top = if ($job.Top) { $job.Top } else { 5 }
   $files = Get-ChildItem -LiteralPath $job.Dir -File -Recurse -Depth $job.Depth -ErrorAction SilentlyContinue |
            ForEach-Object { $_ | Add-Member -NotePropertyName UpName -NotePropertyValue $(if ($job.RelName) { $_.FullName.Substring($job.Dir.TrimEnd('\\').Length).TrimStart('\\').Replace('\\', '/') } else { $_.Name }) -Force -PassThru } |
-           Where-Object { $job.Ext -contains $_.Extension.ToLower() -and $_.Name -notlike '~$*' -and $_.Name -like $job.Like -and (-not $job.NotLike -or $_.Name -notlike $job.NotLike) -and $known -notcontains $_.UpName -and (-not $job.MaxAge -or $_.LastWriteTime -gt (Get-Date).AddDays(-$job.MaxAge)) } |
-           Sort-Object @{ Expression = { Get-FileDate $_.BaseName }; Descending = $true }, @{ Expression = 'LastWriteTime'; Descending = $true } |
+           Where-Object { $job.Ext -contains $_.Extension.ToLower() -and $_.Name -notlike '~$*' -and $_.Name -like $job.Like -and (-not $job.NotLike -or $_.Name -notlike $job.NotLike) -and -not $knownSet.Contains($_.UpName) -and (-not $job.MaxAge -or $_.LastWriteTime -gt (Get-Date).AddDays(-$job.MaxAge)) } |
+           Sort-Object @{ Expression = { $fd = Get-FileDate $_.BaseName; if ($fd -eq '00000000' -and $_.UpName -ne $_.Name) { $fd = Get-FileDate $_.UpName }; $fd }; Descending = $true }, @{ Expression = 'LastWriteTime'; Descending = $true } |
            Select-Object -First $top
   }
   if ($job.Known -and -not $files) { Say "[$($job.Name)] 새 파일 없음"; continue }
