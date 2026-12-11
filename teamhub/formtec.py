@@ -19,7 +19,8 @@ KEYS = [
     ("lot", r"LOT\s*NO\.?|LOT|BATCH\s*NO\.?|BATCH|BAT\.?\s*NO\.?|제\s*조\s*번\s*호|로\s*트\s*번\s*호"),
     ("net", r"내\s*용\s*량|NET\s*WEIGHT|NET\s*WT\.?|NET|순\s*중\s*량|중\s*량"),
 ]
-_KEY_RE = [(k, re.compile(rf"^(\s*(?:{p})(?![A-Za-z가-힣])\s*[:：]?\s*)(.*?)\s*$", re.I)) for k, p in KEYS]
+# 줄 맨 앞 칸: 값은 두 칸 이상 띄운 곳까지 (그 뒤 'NET: 25kg' 같은 다음 칸은 따로)
+_KEY_RE = [(k, re.compile(rf"^(\s*(?:{p})(?![A-Za-z가-힣])\s*[:：]?\s*)(.*?)(\s{{2,}}\S.*)?\s*$", re.I)) for k, p in KEYS]
 _IMPORTER = re.compile(r"^(\s*)(수입원\s*\(\s*판매원\s*\)|판매원|수입원)(\s*[:：]\s*)(.*이알씨.*)$")
 _DATE = re.compile(r"(\d{4})\s*([./\-년])\s*(\d{1,2})\s*([./\-월])\s*(\d{1,2})\s*(일?)")
 
@@ -104,49 +105,109 @@ def _looks_value(kind: str, s: str) -> bool:
     return bool(re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z\-_/.() ]*", s))
 
 
-def _patch_block(block: bytes, new: dict, report: dict) -> bytes:
-    out, i, pending = bytearray(), 0, None
-    for j, end, text in _texts(block):
-        lines = text.split("\r\n")
-        changed = False
-        for li, line in enumerate(lines):
-            if pending and li == 0 and _looks_value(pending, line):       # 칸 이름과 값이 따로 된 라벨: 바로 다음 글자 객체가 값
-                v = _value(pending, new, line)
-                if v:
-                    report.setdefault(pending, set()).add(f"{line.strip()} → {v}")
-                    lines[li], changed = v, True
-                else:
-                    report.setdefault("keep_" + pending, set()).add(line.strip())
-                pending = None
+_IMPORTER_KEY = re.compile(r"^(\s*)(수입원\s*\(\s*판매원\s*\)|판매원|수입원)(\s*[:：]\s*)$")
+# 줄 가운데 칸: 'Origin: Elixarome       Batch: 20260825-01/S48385' (값은 두 칸 이상 띄운 곳이나 줄 끝까지)
+_INLINE = [(k, re.compile(rf"(?<![A-Za-z가-힣])((?:{p})(?![A-Za-z가-힣])\s*[:：]\s*)(\S(?:.*?\S)?)(?=\s{{2,}}|$)", re.I)) for k, p in KEYS]
+
+
+def _set(report: dict, kind: str, old: str, v: str):
+    report.setdefault(kind, set()).add(f"{old.strip()} → {v}" if v != old.strip() else f"{v} (그대로)")
+
+
+def _importer_want(new: dict) -> str:
+    return {"erc": "수입원(판매원)", "other": "판매원"}.get(new.get("importer") or "", "")
+
+
+def _patch_lines(lines: list, new: dict, report: dict) -> dict:
+    """한 글자 객체의 줄들을 바꿈. 값이 없는 칸 이름 줄({줄 번호: 종류})을 돌려줌 — 값은 다음 객체의 같은 줄에 있음."""
+    keys_only = {}
+    for li, line in enumerate(lines):
+        hit = False
+        for kind, rx in _KEY_RE:                     # 줄 맨 앞 칸 이름
+            m = rx.match(line)
+            if not m:
                 continue
-            hit = False
-            for kind, rx in _KEY_RE:
-                m = rx.match(line)
-                if not m:
-                    continue
-                hit = True
-                if not m[2]:                          # '제조일자' 만 있고 값은 다음 객체
-                    pending = kind
-                    break
-                v = _value(kind, new, m[2])
-                if v:
-                    report.setdefault(kind, set()).add(f"{m[2]} → {v}" if v != m[2] else f"{v} (그대로)")
-                    lines[li], changed = m[1] + v, True
-                else:
-                    report.setdefault("keep_" + kind, set()).add(m[2])
-                pending = None
+            hit = True
+            if not m[2] and not m[3]:
+                keys_only[li] = kind
                 break
-            if hit:
-                continue
-            imp = _IMPORTER.match(line)
-            if imp and new.get("importer") in ("erc", "other"):
-                want = "수입원(판매원)" if new["importer"] == "erc" else "판매원"
-                if imp[2].replace(" ", "") != want:
-                    report.setdefault("importer", set()).add(f"{imp[2]} → {want}")
-                lines[li], changed = imp[1] + want + imp[3] + imp[4], True
-        if not changed:
+            v = _value(kind, new, m[2]) if m[2] else ""
+            if v:
+                _set(report, kind, m[2], v)
+            elif m[2]:
+                report.setdefault("keep_" + kind, set()).add(m[2])
+            lines[li] = m[1] + (v or m[2]) + _inline(m[3] or "", new, report)
+            break
+        if hit:
             continue
-        t = "\r\n".join(lines)
+        imp = _IMPORTER.match(line)                  # '판매원 : 주식회사 이알씨' (한 줄에 같이)
+        want = _importer_want(new)
+        if imp and want:
+            if imp[2].replace(" ", "") != want:
+                report.setdefault("importer", set()).add(f"{imp[2]} → {want}")
+            lines[li] = imp[1] + want + imp[3] + imp[4]
+            continue
+        if _IMPORTER_KEY.match(line):
+            keys_only[li] = "importer"
+            continue
+        lines[li] = _inline(line, new, report)       # 줄 가운데 칸
+    return keys_only
+
+
+def _inline(line: str, new: dict, report: dict) -> str:
+    for kind, rx in _INLINE:
+        def rep(m, kind=kind):
+            v = _value(kind, new, m[2])
+            if not v:
+                report.setdefault("keep_" + kind, set()).add(m[2])
+                return m[0]
+            _set(report, kind, m[2], v)
+            return m[1] + v
+        line = rx.sub(rep, line)
+    return line
+
+
+def _patch_block(block: bytes, new: dict, report: dict) -> bytes:
+    objs = list(_texts(block))
+    texts = [t for _, _, t in objs]
+    for k in range(len(texts)):
+        lines = texts[k].split("\r\n")
+        keys_only = _patch_lines(lines, new, report)
+        texts[k] = "\r\n".join(lines)
+        if not keys_only or k + 1 >= len(texts):
+            continue
+        # 칸 이름 객체 다음 객체가 값: 같은 줄 번호끼리 짝 (한글라벨 표). 칸 이름이 한 줄뿐이면 값 객체 첫 줄
+        vals = texts[k + 1].split("\r\n")
+        single = len(lines) == 1
+        for li, kind in keys_only.items():
+            vi = 0 if single else li
+            if vi >= len(vals):
+                continue
+            old = vals[vi]
+            if kind == "importer":
+                want = _importer_want(new)
+                if want and "이알씨" in old:     # 회사가 이알씨인 라벨만 칸 이름을 바꿈 (켐코스 라벨은 주소·경고표지까지 달라서 안 건드림)
+                    cur = re.sub(r"\s", "", lines[li]).rstrip(":：")
+                    if cur != want:
+                        report.setdefault("importer", set()).add(f"{cur} → {want}")
+                    lines[li] = re.sub(r"(수입원\s*\(\s*판매원\s*\)|판매원|수입원)", want, lines[li], count=1)
+                elif want:
+                    report.setdefault("warn", set()).add(f"양식 라벨의 판매원이 '{old.strip()}' — 이알씨 라벨이 아니라 수입원·주소·경고표지를 직접 확인해 주세요")
+                continue
+            if not _looks_value(kind, old):
+                continue
+            v = _value(kind, new, old)
+            if v:
+                _set(report, kind, old, v)
+                vals[vi] = v
+            else:
+                report.setdefault("keep_" + kind, set()).add(old.strip())
+        texts[k] = "\r\n".join(lines)
+        texts[k + 1] = "\r\n".join(vals)
+    out, i = bytearray(), 0
+    for (j, end, old), t in zip(objs, texts):
+        if t == old:
+            continue
         out += block[i:j + 4] + len(t).to_bytes(4, "little") + t.encode("utf-16-le")
         i = end
     out += block[i:]
@@ -162,6 +223,8 @@ def _fix_trailer(out: bytearray) -> bytes:
     new_tr = m.group(1) + b"," + str(pos - 69).encode() + b"/ "
     pad = len(old_tr) - len(new_tr)
     out[pos:pos + len(old_tr)] = new_tr + b" " * pad if pad >= 0 else new_tr
+    if pad < 0:                    # 새 꼬리가 길어지면 뒤 공백을 그만큼 지워 파일 끝 길이를 맞춤 (make_label.py 와 같이)
+        del out[pos + len(new_tr):pos + len(new_tr) - pad]
     return bytes(out)
 
 
@@ -206,5 +269,5 @@ def make_label(template: bytes, out_stem: str, new: dict) -> tuple:
     if raw.count(placeholder) != 2:
         raise LabelError("라벨 파일 이름을 넣지 못했습니다")
     rep = {k: sorted(v) for k, v in report.items()}
-    missing = [k for k in ("lot", "mfg", "net") if str(new.get(k) or "").strip() and k not in rep]
+    missing = [k for k in ("mfg", "net") if str(new.get(k) or "").strip() and k not in rep]   # 한글라벨엔 Lot 칸이 없음
     return raw.replace(placeholder, name), rep, missing

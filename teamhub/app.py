@@ -10360,7 +10360,7 @@ def delivery_label_pick(jid: int, i: int, body: dict, _: dict = Depends(upload_u
     같은 품목의 가장 최근 라벨 → {pick: 번호 | -1}. 폴더 이름(영문 품목)·파일 이름(한글 품목) 둘 다 봄, 같은 거래처면 조금 더."""
     with db() as c:
         lb = _deliv_label(c, jid, i)
-    best, pick = (0.0, ""), -1
+    scored = []
     for k, x in enumerate((body.get("cands") or [])[:20000]):
         parts = str(x.get("p") or "").replace("\\", "/").split("/")
         if len(parts) < 2:
@@ -10370,10 +10370,10 @@ def delivery_label_pick(jid: int, i: int, body: dict, _: dict = Depends(upload_u
         if s < 0.72:
             continue
         s += 0.15 if _nm(parts[0]) == _nm(lb["customer"]) else 0
-        key = (round(s, 1), str(x.get("t") or ""))
-        if key > best:
-            best, pick = key, k
-    return {"pick": pick}
+        scored.append(((round(s, 1), str(x.get("t") or "")), k))
+    scored.sort(reverse=True)
+    picks = [k for _, k in scored[:5]]          # PC 가 차례로 써 보다가 수입원이 안 맞는 양식(켐코스 라벨 등)은 건너뜀
+    return {"pick": picks[0] if picks else -1, "picks": picks}
 
 
 @app.post("/api/delivery-jobs/{jid}/label/{i}")
@@ -10389,13 +10389,13 @@ async def delivery_label_make(jid: int, i: int, file: UploadFile = File(...), _:
         data, rep, missing = formtec.make_label(await file.read(), stem, lb["new"])
     except Exception as e:
         raise HTTPException(422, f"라벨을 못 만들었습니다: {e}")
-    names = {"lot": "Lot", "mfg": "제조일", "exp": "유통기한", "net": "내용량", "importer": "수입원"}
+    names = {"lot": "Lot", "mfg": "제조일", "exp": "유통기한", "net": "내용량", "importer": "수입원", "warn": "⚠"}
     msg = "; ".join(f"{names.get(k, k)} {', '.join(v)}" for k, v in rep.items() if not k.startswith("keep_"))
     keep = "; ".join(f"{names.get(k[5:], k[5:])} 값이 없어 그대로({', '.join(v)})" for k, v in rep.items() if k.startswith("keep_"))
     if missing:
         keep += ("; " if keep else "") + "라벨에서 못 찾은 칸: " + ", ".join(names[k] for k in missing)
     return Response(content=data, media_type="application/octet-stream", headers={
-        "X-Name": urllib.parse.quote(src), "X-Report": urllib.parse.quote(f"{lb['pname']}: {msg or '바꾼 칸 없음'}" + (f" ({keep})" if keep else ""))})
+        "X-Name": urllib.parse.quote(src), "X-Warn": "1" if rep.get("warn") else "0", "X-Report": urllib.parse.quote(f"{lb['pname']}: {msg or '바꾼 칸 없음'}" + (f" ({keep})" if keep else ""))})
 
 
 @app.post("/api/delivery-jobs/{jid}/done")

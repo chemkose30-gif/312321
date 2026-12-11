@@ -3239,10 +3239,10 @@ function Pull-Deliveries {
       if (-not (Test-Path -LiteralPath $custDir)) {   # 이름이 조금 다른 거래처 폴더 (주식회사·괄호·띄어쓰기)
         $n = $cust -replace '\\s|\\(|\\)|㈜|주식회사|\\(주\\)', ''
         $m = @(Get-ChildItem -LiteralPath $delivDir -Directory -ErrorAction SilentlyContinue | Where-Object { $x = $_.Name -replace '\\s|\\(|\\)|㈜|주식회사|\\(주\\)', ''; $x.Length -ge 2 -and $n.Length -ge 2 -and ($x -eq $n -or $x.Contains($n) -or $n.Contains($x)) })
-        if ($m.Count -eq 1) { $custDir = $m[0].FullName } else { New-Item -ItemType Directory -Path $custDir -ErrorAction Stop | Out-Null; $log.Add("거래처 폴더 새로 만듦: $cust") }
+        if ($m.Count -eq 1) { $custDir = $m[0].FullName } else { [void][IO.Directory]::CreateDirectory($custDir); $log.Add("거래처 폴더 새로 만듦: $cust") }
       }
       $target = Join-Path $custDir $folder
-      if (-not (Test-Path -LiteralPath $target)) { New-Item -ItemType Directory -Path $target -ErrorAction Stop | Out-Null }
+      if (-not (Test-Path -LiteralPath $target)) { [void][IO.Directory]::CreateDirectory($target); $log.Add("폴더 새로 만듦: $folder") }   # 납기 날짜 폴더 (없으면 거래처 폴더까지)
       foreach ($f in @($jb.files)) {
         $name = [uri]::UnescapeDataString($f.name_enc); $dest = Join-Path $target $name
         if (Test-Path -LiteralPath $dest) { $log.Add("이미 있어 그대로 둠: $name"); continue }
@@ -3257,15 +3257,26 @@ function Pull-Deliveries {
           $root = $delivDir.TrimEnd('\\')
           $dgz = @(Get-ChildItem -LiteralPath $delivDir -Filter *.dgz -File -Recurse -Depth 5 -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ p = $_.FullName.Substring($root.Length).TrimStart('\\').Replace('\\', '/'); t = $_.LastWriteTime.ToString('yyyyMMddHHmm'); f = $_.FullName } })
         }
-        $pick = (Post-Json ("${host}/api/delivery-jobs/" + $jb.id + "/label/" + $lb.i + "/pick") @{ cands = @($dgz | ForEach-Object { @{ p = $_.p; t = $_.t } }) }).pick
-        if ($pick -lt 0 -or $pick -ge $dgz.Count) { $log.Add("라벨: '$pn' 지난 라벨(.dgz)을 납품서류에서 못 찾음 — 디자인프로로 직접 만들어 주세요"); continue }
-        $src = $dgz[$pick]
+        $pk = Post-Json ("${host}/api/delivery-jobs/" + $jb.id + "/label/" + $lb.i + "/pick") @{ cands = @($dgz | ForEach-Object { @{ p = $_.p; t = $_.t } }) }
+        $picks = @(foreach ($x in @($pk.picks)) { foreach ($y in @($x)) { [int]$y } })
+        if (-not $picks.Count) { $log.Add("라벨: '$pn' 지난 라벨(.dgz)을 납품서류에서 못 찾음 — 디자인프로로 직접 만들어 주세요"); continue }
         $tin = Join-Path $env:TEMP 'teamhub_label_in.dgz'; $tout = Join-Path $env:TEMP 'teamhub_label_out.dgz'; $thd = Join-Path $env:TEMP 'teamhub_label_hd.txt'
-        Copy-Item -LiteralPath $src.f $tin -Force
-        $fn = [uri]::EscapeDataString([IO.Path]::GetFileName($src.f))
-        $code = curl.exe -s -X POST -H "X-Upload-Key: $key" -H "X-File-Name: $fn" -F "file=@$tin" -D $thd -o $tout -w "%{http_code}" ("${host}/api/delivery-jobs/" + $jb.id + "/label/" + $lb.i)
-        if ("$code" -ne '200') { $log.Add("라벨: '$pn' 만들기 실패 ($code) — 양식: $($src.p)"); $ok = $false; continue }
-        $hd = Get-Content -LiteralPath $thd
+        $keep = $null; $made = $false
+        foreach ($pi in $picks) {   # 같은 품목 최근 라벨부터 — 수입원이 안 맞는 양식(켐코스 라벨 등)이면 다음 것
+          if ($pi -lt 0 -or $pi -ge $dgz.Count) { continue }
+          $src = $dgz[$pi]
+          Copy-Item -LiteralPath $src.f $tin -Force
+          $fn = [uri]::EscapeDataString([IO.Path]::GetFileName($src.f))
+          $code = curl.exe -s -X POST -H "X-Upload-Key: $key" -H "X-File-Name: $fn" -F "file=@$tin" -D $thd -o $tout -w "%{http_code}" ("${host}/api/delivery-jobs/" + $jb.id + "/label/" + $lb.i)
+          if ("$code" -ne '200') { $log.Add("라벨: '$pn' 양식 $($src.p) 로 못 만듦 ($code)"); continue }
+          $hd = Get-Content -LiteralPath $thd
+          $warn = ($hd | Where-Object { $_ -match '^X-Warn:\\s*1' }) -ne $null
+          if ($warn -and $null -eq $keep) { $keep = @{ src = $src; tmp = (Join-Path $env:TEMP 'teamhub_label_keep.dgz'); hd = $hd }; Copy-Item -LiteralPath $tout $keep.tmp -Force }
+          if ($warn) { continue }
+          $made = $true; break
+        }
+        if (-not $made -and $keep) { $src = $keep.src; $hd = $keep.hd; Copy-Item -LiteralPath $keep.tmp $tout -Force; $made = $true }
+        if (-not $made) { $ok = $false; continue }
         $nm = ($hd | Where-Object { $_ -match '^X-Name:\\s*(\\S+)' } | Select-Object -First 1) -replace '^X-Name:\\s*', ''
         $rep = ($hd | Where-Object { $_ -match '^X-Report:\\s*(\\S+)' } | Select-Object -First 1) -replace '^X-Report:\\s*', ''
         $nm = if ($nm) { [uri]::UnescapeDataString($nm.Trim()) } else { [IO.Path]::GetFileName($src.f) }
