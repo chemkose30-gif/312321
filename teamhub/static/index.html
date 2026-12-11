@@ -1631,7 +1631,7 @@ async function openOrderDocs(mid) {
     <div class="grid2">
       <div><label>거래처 ${c.known ? '<small class="muted">(전에 거래한 곳 — 정보 자동)</small>' : c.asked ? '<small class="down">(처음 보는 거래처 — 확인해 주세요)</small>' : ''}</label>
         <input id="odCust" list="odCustList" value="${esc(c.name)}"><datalist id="odCustList">${(c.candidates || []).map(n => `<option value="${esc(n)}">`).join('')}</datalist></div>
-      <div><label>납기</label><input id="odDue" value="${esc(d.due)}"></div>
+      <div><label>납기 <small class="muted">(거래명세서 일자 · 납품 폴더 날짜)</small></label><input id="odDue" value="${esc(d.due)}"></div>
     </div>
     <div class="muted" style="font-size:12px;margin-top:8px">🛃 통관서류 폴더에서 올라온 필증 ${d.n_decl}개 · 확인증 ${d.n_conf}개 중에서 찾았습니다.${d.indexing ? ' <b>아직 PDF 를 다 못 훑었습니다 — 1~2분 뒤 다시 열면 더 찾습니다.</b>' : ''}${!d.n_decl && !d.n_conf && !d.indexing ? ' (재고 → ⚙ 자동 업로드에서 <b>통관서류 폴더</b>를 넣어 두면 PC 가 올려 줍니다)' : ''}</div>
     <div id="odItems">${d.items.map(itemHtml).join('') || '<div class="muted" style="padding:14px 0">발주에서 품목을 못 읽었습니다.</div>'}</div>
@@ -1746,10 +1746,22 @@ async function openOrderDocs(mid) {
     $('#lbPreset', bg).onchange = () => { const p = LABEL_PRESETS[$('#lbPreset', bg).value]; if (p) $$('[data-lb]', bg).forEach(i => i.value = p[i.dataset.lb]); };
     $$('[data-lb]', bg).forEach(i => i.oninput = () => { $('#lbPreset', bg).value = 'custom'; });
 
+    // 납기 칸 ('12월15일', '12/15', '2026-12-15', '261215') → 'YYYY-MM-DD' (못 읽으면 오늘). 연도가 없으면 가까운 앞날로
+    const dueDate = () => {
+      const v = $('#odDue', bg).value.trim(), t = new Date(), y = t.getFullYear();
+      const pad = n => String(n).padStart(2, '0');
+      let m = v.match(/(20\d{2})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})/) || v.match(/(?:^|\D)(\d{2})(\d{2})(\d{2})(?:\D|$)/);
+      if (m) return `${m[1].length === 2 ? '20' + m[1] : m[1]}-${pad(+m[2])}-${pad(+m[3])}`;
+      m = v.match(/(\d{1,2})\s*[월/.\-]\s*(\d{1,2})/);
+      if (!m) return todayStr();
+      let dt = new Date(y, +m[1] - 1, +m[2]);
+      if (dt < new Date(y, t.getMonth(), t.getDate() - 60)) dt = new Date(y + 1, +m[1] - 1, +m[2]);
+      return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+    };
     $('#odSt', bg).onclick = () => {
       const b = blocks(), cust = $('#odCust', bg).value.trim();
       const same = cust === c.name;
-      const tpl = {doc_type: 'statement', customer_name: cust, quote_date: todayStr(), status: 'sent', vat_mode: (same && c.vat_mode) || 'separate',
+      const tpl = {doc_type: 'statement', customer_name: cust, quote_date: dueDate(), status: 'sent', vat_mode: (same && c.vat_mode) || 'separate',
         title: '', delivery: $('#odDue', bg).value.trim() ? '납기 ' + $('#odDue', bg).value.trim() : '', valid_until: '',
         payment_terms: same ? c.payment_terms || '' : '', transport: same ? c.transport || '' : '', note: '',
         items: b.map(x => ({cas_no: x.cas, name: x.sname || x.pname, prod_cd: x.it.prod?.code || '', spec: x.spec, unit: x.unit,
@@ -1777,15 +1789,7 @@ async function openOrderDocs(mid) {
       const b = blocks();
       if (!b.length) { toast('품목이 없습니다.'); return; }
       // 폴더 이름: '261215 Capric acid 20kg' (날짜 = 납기, 없으면 오늘)
-      const due = $('#odDue', bg).value.trim(), dm = due.match(/(\d{1,2})\s*[월/.\-]\s*(\d{1,2})/);
-      const t = new Date(), y = t.getFullYear();
-      let dd = todayStr();
-      if (dm) {
-        let dt = new Date(y, +dm[1] - 1, +dm[2]);
-        if (dt < new Date(y, t.getMonth(), t.getDate() - 60)) dt = new Date(y + 1, +dm[1] - 1, +dm[2]);
-        dd = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-      }
-      const ymd = dd.slice(2).replace(/-/g, '');
+      const ymd = dueDate().slice(2).replace(/-/g, '');
       const q = x => `${x.it.qty ?? ''}${x.it.unit || 'kg'}`;
       const nm = x => (x.pname || x.it.name).replace(/[\\/:*?"<>|]/g, ' ').trim();
       const folder = b.length === 1 ? `${ymd} ${nm(b[0])} ${q(b[0])}` : `${ymd} ${nm(b[0])} 외 ${b.length - 1}건`;

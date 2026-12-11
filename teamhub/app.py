@@ -10028,7 +10028,11 @@ def _prepare_order(c, order: dict, text: str) -> dict:
                           "lots": lots, "prev": prev, "prod": prod, "decl": decl, "conf": conf[:6], "cases": cf})
     company = {k: get_setting(c, "company_" + k) for k in COMPANY_KEYS}
     n_docs = {k: sum(1 for d in docs if d["kind"] == k) for k in ("decl", "conf")}
-    return {"customer": customer, "items": out_items, "company": company, "due": order.get("due") or "",
+    due = order.get("due") or ""
+    if not due:          # AI 가 납기를 안 넣었으면 '납기 : 12월15일' · '납기 12/15' 를 글에서
+        m = re.search(r"납\s*기\s*(?:일)?\s*[:：]?\s*((?:20\d{2}\s*[-./년]\s*)?\d{1,2}\s*(?:월|[-./])\s*\d{1,2}\s*일?|\d{6})", text or "")
+        due = m[1].strip() if m else ""
+    return {"customer": customer, "items": out_items, "company": company, "due": due,
             "indexing": indexing, "n_decl": n_docs["decl"], "n_conf": n_docs["conf"],
             "note": order.get("note") or "", "address": order.get("address") or "",
             "storage": get_setting(c, "label_storage", "직사광선을 피하고 서늘하고 건조한 곳에 밀봉하여 보관"),
