@@ -3926,7 +3926,7 @@ def cost_compute(b: CostIn) -> dict:
                      "landed": krw + per, "supply": round(i.qty * (krw + per))})
     total = sum(r["supply"] for r in rows)
     d = b.customs_date.replace("-", "")
-    return {"rows": rows, "fees": [{"name": f.name, "amount": f.amount} for f in b.fees if f.amount],
+    return {"rows": rows, "fees": [{"name": ai_mail.fee_name(f.name), "amount": f.amount} for f in b.fees if f.amount],
             "fee_total": fee_total, "qty": tq, "amount_fx": sum(r["amount_fx"] for r in rows),
             "amount_krw": sum(r["amount_krw"] for r in rows), "duty": sum(r["duty"] for r in rows),
             "total": total, "total_vat": round(total * 1.1),
@@ -4680,6 +4680,7 @@ REMIT_FEE = 8000   # 송금전신료 — 은행에서 내는 돈이라 정산서
 
 def with_remit_fee(fees: list) -> list:
     """정산서에서 읽은 통관수수료에 송금전신료가 없으면 8,000원을 더함."""
+    fees = [{**f, "name": ai_mail.fee_name(f.get("name") or "")} for f in fees]
     if any(re.search(r"송금|전신", f.get("name") or "") and (f.get("amount") or 0) for f in fees):
         return fees
     return [x for x in fees if not re.search(r"송금|전신", x.get("name") or "")] + [{"name": "송금전신료", "amount": REMIT_FEE}]
@@ -5878,7 +5879,7 @@ def costs_defaults(company: str = "이알씨", user: dict = Depends(current_user
         ships = [dict(r) for r in c.execute(
             "SELECT id, item, qty, unit, supplier, bl_no, cs_cleared_at, eta FROM shipments"
             " WHERE COALESCE(NULLIF(cs_cleared_at, ''), eta) >= date('now', '-90 day') ORDER BY COALESCE(NULLIF(cs_cleared_at, ''), eta) DESC LIMIT 60")]
-    return {"fees": names, "shipments": ships, "template": tpl.exists()}
+    return {"fees": [ai_mail.fee_name(n) for n in names], "shipments": ships, "template": tpl.exists()}
 
 
 def cost_made_here(filename: str) -> bool:

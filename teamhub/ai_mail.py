@@ -204,7 +204,17 @@ def extract_costs(blocks: list) -> dict:
         raise RuntimeError("AI 가 이 서류 처리를 거절했습니다.")
     if response.stop_reason == "max_tokens":
         raise RuntimeError("서류가 너무 길어 끝까지 읽지 못했습니다.")
-    return json.loads(next((b.text for b in response.content if b.type == "text"), "{}"))
+    r = json.loads(next((b.text for b in response.content if b.type == "text"), "{}"))
+    for f in r.get("fees") or []:
+        f["name"] = fee_name(f.get("name") or "")
+    return r
+
+
+def fee_name(n: str) -> str:
+    """통관수수료 항목 이름 바로잡기: '송금 전심료'(오타)·'송금전신 료' → '송금전신료'."""
+    if re.search(r"송\s*금\s*전\s*[심신]\s*료", n or ""):
+        return "송금전신료"
+    return (n or "").strip()
 
 
 IMPDOC_SYSTEM = """당신은 향료·화학 원료 수입 회사(이알씨/켐코스)의 회계 비서입니다. 수입관리대장에 적을 서류 한 건(PDF·스캔본)을 읽고 JSON 으로 답합니다.
