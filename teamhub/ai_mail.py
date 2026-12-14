@@ -137,6 +137,7 @@ def to_candidates(result: dict) -> list:
 # ---- 수입 통관 정산서·청구서(스캔 PDF 포함) → 원가계산서 입력값
 COST_SYSTEM = """당신은 향료·화학 원료 수입 회사(이알씨/켐코스)의 회계 비서입니다. 수입 한 건의 서류 묶음(관세사 정산서, 통관 예상경비 청구서,
 수입신고필증, 포워더 인보이스, 창고·운송·하역 세금계산서, 납부서, 송금 내역 등 — 스캔본일 수 있음)을 읽고 원가계산서 입력값을 JSON 으로 뽑습니다.
+- doc_type: 관세사 서류의 제목 — "정산서"(실제 쓴 비용 정산) / "청구서"(통관 예상경비 청구) / 둘 다 아니면 "" (첫 서류 기준).
 - importer: 수입자(납세의무자) 회사 이름 (예: "주식회사 이알씨", "주식회사 켐코스").
 - supplier: 해외 공급사 짧은 이름 (예: JIAXING SUNLONG INDUSTRIAL & TRADING → "Sunlong"). mode: "Sea" / "Air" / "Courier".
 - invoice: 공급사 인보이스 번호(없으면 ""). bl_no: B/L 번호. currency: 결제 통화(USD 등).
@@ -175,11 +176,11 @@ COST_SCHEMA = {
         "notes": {"type": "string"},
         "decl_no": {"type": "string"}, "decl_date": {"type": "string"}, "customs_office": {"type": "string"},
         "tax_base": {"type": "number"}, "import_vat": {"type": "number"}, "pay_amount_fx": {"type": "number"},
-        "invoice_date": {"type": "string"},
+        "invoice_date": {"type": "string"}, "doc_type": {"type": "string"},
     },
     "required": ["importer", "supplier", "mode", "invoice", "bl_no", "currency", "customs_date", "customs_rate", "remit_date", "remit_rate",
                  "items", "fees", "notes", "decl_no", "decl_date", "customs_office", "tax_base", "import_vat", "pay_amount_fx",
-                 "invoice_date"],
+                 "invoice_date", "doc_type"],
     "additionalProperties": False,
 }
 

@@ -44,6 +44,7 @@ async def lifespan(_app):
     threading.Thread(target=ecweb_loop, daemon=True).start()
     threading.Thread(target=imp_auto_loop, daemon=True).start()
     threading.Thread(target=settle_auto_refee, daemon=True).start()
+    threading.Thread(target=settle_kind_fill, daemon=True).start()
     try:
         with db() as c:
             merge_auto_bl_shipments(c)       # 예전에 따로 생긴 B/L 자동 등록 건 정리
@@ -541,7 +542,8 @@ def init_db():
                 ("ecount_customers", "updated_at", "TEXT NOT NULL DEFAULT ''"),
                 ("ledger", "company", "TEXT NOT NULL DEFAULT ''"),
                 ("quote_items", "wh", "TEXT NOT NULL DEFAULT ''"),
-                ("quote_items", "lot", "TEXT NOT NULL DEFAULT ''")):
+                ("quote_items", "lot", "TEXT NOT NULL DEFAULT ''"),
+                ("settlements", "doc_kind", "TEXT NOT NULL DEFAULT ''")):
             if col not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
         # 성능: 동시 읽기/쓰기(WAL) + 자주 찾는 열 색인
@@ -4259,6 +4261,9 @@ async def settlements_upload(file: UploadFile = File(...), user: dict = Depends(
             sid = c.execute("INSERT INTO settlements (filename, doc_date, supplier, size, uploaded_at) VALUES (?, ?, ?, ?, ?)",
                             (filename, d, sup, len(data), now())).lastrowid
     (SETTLE_DIR / f"{sid}.pdf").write_bytes(data)
+    kind = await asyncio.to_thread(settle_pdf_kind, data)     # PDF 제목: 정산서 / 청구서
+    with db() as c:
+        c.execute("UPDATE settlements SET doc_kind = ? WHERE id = ?", (kind, sid))
     settle_auto_soon()
     return {"ok": True, "id": sid, "date": d, "supplier": sup}
 
@@ -4304,15 +4309,17 @@ def _settle_match(c) -> list:
         near.append((od, re.sub(r"[^a-z가-힣]", "", (x["supplier"] or "").lower()), x))
     near.sort(key=lambda t: t[0])
     keys = [t[0] for t in near]
-    rows = [dict(s) for s in c.execute("SELECT id, filename, doc_date, supplier, status, cost_filename, error, extract"
+    rows = [dict(s) for s in c.execute("SELECT id, filename, doc_date, supplier, status, cost_filename, error, extract, doc_kind"
                                          " FROM settlements ORDER BY doc_date DESC, id DESC")]
     for s in rows:
         ex = s.pop("extract") or ""
         s["has_extract"] = 1 if ex else 0
         try:
-            s["_items"] = [i.get("item") or "" for i in (json.loads(ex).get("items") or [])] if ex else []
-        except (ValueError, AttributeError):
-            s["_items"] = []
+            exd = json.loads(ex) if ex else {}
+        except ValueError:
+            exd = {}
+        s["_items"] = [i.get("item") or "" for i in (exd.get("items") or [])] if isinstance(exd, dict) else []
+        s["kind"] = settle_kind(s["filename"], s.pop("doc_kind"), exd if isinstance(exd, dict) else None)
     auto_files = {s["cost_filename"] for s in rows if s["status"] == "auto" and s["cost_filename"]}
     taken = {s["cost_filename"] for s in rows if s["status"] != "auto" and s["cost_filename"]}   # 이미 다른 정산서와 짝지은 원가계산서
 
@@ -4373,8 +4380,16 @@ def _settle_match(c) -> list:
     return out
 
 
-def settle_kind(filename: str) -> str:
-    """'청구서'(관세사 통관 예상경비 — 미리 받는 돈) / '정산서'(실제 쓴 돈 정산 — 원가계산서는 이걸로)."""
+def settle_kind(filename: str, doc_kind: str = "", extract: dict = None) -> str:
+    """'bill'(청구서: 관세사 통관 예상경비 — 미리 받는 돈) / 'settle'(정산서: 실제 쓴 돈 — 원가계산서는 이걸로).
+    PDF 에 적힌 제목(올릴 때 글자를 읽어 둠, 스캔본은 AI 가 읽은 doc_type)으로, 둘 다 없으면 파일 이름으로."""
+    if doc_kind in ("bill", "settle"):
+        return doc_kind
+    dt = ((extract or {}).get("doc_type") or "").replace(" ", "")
+    if "정산" in dt:
+        return "settle"
+    if "청구" in dt:
+        return "bill"
     base = (filename or "").replace("\\", "/").split("/")[-1]
     if "정산" in base:
         return "settle"
@@ -4383,11 +4398,29 @@ def settle_kind(filename: str) -> str:
     return "settle"
 
 
+def settle_pdf_kind(data: bytes) -> str:
+    """PDF 글자에서 제목: '정 산 서'·'청 구 서' (띄어 쓴 것도). 글자가 없으면(스캔본) '?'."""
+    import pypdfium2 as pdfium
+    try:
+        pdf = pdfium.PdfDocument(data)
+        try:
+            txt = "".join(pdf[i].get_textpage().get_text_range() for i in range(min(2, len(pdf))))
+        finally:
+            pdf.close()
+    except Exception:
+        return "?"
+    t = re.sub(r"\s+", "", txt)
+    if len(t) < 3:
+        return "?"
+    hits = [(t.find(w), k) for w, k in (("정산서", "settle"), ("정산내역", "settle"), ("청구서", "bill"), ("예상경비", "bill"))
+            if t.find(w) >= 0]
+    return min(hits)[1] if hits else "?"      # 가장 먼저 나온 것 = 제목
+
+
 def _settle_pair_bills(rows: list):
     """청구서마다 같은 건의 정산서(같은 공급사·±20일, 품목을 알면 품목도)가 있으면 bill_of = 그 정산서 id."""
-    sets = [r for r in rows if settle_kind(r["filename"]) == "settle"]
+    sets = [r for r in rows if r["kind"] == "settle"]
     for r in rows:
-        r["kind"] = settle_kind(r["filename"])
         r["bill_of"] = None
         if r["kind"] != "bill" or not r["doc_date"]:
             continue
@@ -4418,6 +4451,10 @@ def settle_drop_bills(c, rows: list) -> int:
     같은 건 정산서가 있으면 그 정산서로 다시 만듦."""
     n = 0
     for r in rows:
+        if r["kind"] == "settle" and r["status"] == "bill":   # 예전에 파일 이름만 보고 청구서로 뺐는데 PDF 제목은 정산서
+            c.execute("UPDATE settlements SET status = CASE extract WHEN '' THEN 'new' ELSE 'read' END WHERE id = ?", (r["id"],))
+            r["status"] = "read" if r["has_extract"] else "new"
+            n += 1
         if r["kind"] == "bill" and r["status"] in ("new", "read", "auto"):
             if r["status"] == "auto" and r["cost_filename"]:
                 c.execute("DELETE FROM cost_sheets WHERE filename = ?", (r["cost_filename"],))
@@ -4664,6 +4701,10 @@ def settle_auto_run():
             try:
                 with AI_LOCK:
                     r = _settle_extract(x["id"])
+                if settle_kind(x["filename"], "", r) == "bill" and "청구" in (r.get("doc_type") or ""):   # 스캔본: AI 가 읽은 제목이 청구서
+                    with db() as c:
+                        c.execute("UPDATE settlements SET status = 'bill', doc_kind = 'bill' WHERE id = ?", (x["id"],))
+                    continue
                 body = settle_body(r)
                 res = cost_compute(body)
                 with db() as c:
@@ -4679,6 +4720,26 @@ def settle_auto_run():
                                        " — 송금환율 확인 필요 (이익분석 → 원가계산서)")
     finally:
         SETTLE_LOCK.release()
+
+
+def settle_kind_fill():
+    """한 번: 예전에 올린 정산서·청구서 PDF 의 제목을 읽어 doc_kind 채움 → 청구서로 만든 자동 원가계산서는 목록 볼 때 정리됨."""
+    time.sleep(8)
+    try:
+        with db() as c:
+            ids = [r[0] for r in c.execute("SELECT id FROM settlements WHERE doc_kind = ''")]
+        for sid in ids:
+            f = SETTLE_DIR / f"{sid}.pdf"
+            k = settle_pdf_kind(f.read_bytes()) if f.exists() else "?"
+            with db() as c:
+                c.execute("UPDATE settlements SET doc_kind = ? WHERE id = ?", (k, sid))
+            time.sleep(0.02)
+        if ids:
+            with db() as c:
+                n = {k: v for k, v in c.execute("SELECT doc_kind, COUNT(*) FROM settlements GROUP BY doc_kind")}
+            print(f"[cost] 정산서·청구서 제목 읽음 {len(ids)}개: {n}", flush=True)
+    except Exception as e:
+        print(f"[cost] 정산서·청구서 제목 읽기 실패: {e}", flush=True)
 
 
 def settle_auto_refee():
