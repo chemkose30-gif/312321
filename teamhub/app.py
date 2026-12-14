@@ -4141,13 +4141,27 @@ def costs_make(body: CostIn, download: bool = False, save: bool = False, to_fold
         with db() as c:
             cost_save(c, body, r, settle_id)
         r["saved"] = True
-    if download or to_folder:
+    t0 = time.time()
+    if download:
         buf = io.BytesIO()
         cost_workbook(body, r).save(buf)
         if to_folder:
             with db() as c:
                 cost_outbox_add(c, body.company, r["filename"], buf.getvalue())
             r["queued"] = True
+    elif to_folder:   # 저장만 누를 때: 엑셀(양식 변환이 느림)은 뒤에서 만들어 폴더로 보낼 목록에 넣음 — 창은 바로 닫힘
+        def bg(body=body, r=dict(r)):
+            try:
+                b2 = io.BytesIO()
+                cost_workbook(body, r).save(b2)
+                with db() as c:
+                    cost_outbox_add(c, body.company, r["filename"], b2.getvalue())
+            except Exception as e:
+                print(f"[cost] 폴더용 엑셀 못 만듦 {r.get('filename')}: {e}", flush=True)
+        threading.Thread(target=bg, daemon=True).start()
+        r["queued"] = True
+    if save:
+        print(f"[cost] 저장 {r['filename']} 엑셀 {time.time() - t0:.1f}s", flush=True)
     if download:
         return Response(content=buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers={"Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(r["filename"])})
