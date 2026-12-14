@@ -4263,24 +4263,56 @@ async def settlements_upload(file: UploadFile = File(...), user: dict = Depends(
     return {"ok": True, "id": sid, "date": d, "supplier": sup}
 
 
+def _item_key(x: str) -> str:
+    return re.sub(r"[^a-z0-9가-힣]", "", (x or "").lower())
+
+
+def _item_same(a: str, b: str) -> bool:
+    """품목 이름이 같은 것인지 (대소문자·띄어쓰기·괄호 무시, 한쪽이 다른 쪽을 품거나 거의 같으면)."""
+    import difflib
+    ka, kb = _item_key(a), _item_key(b)
+    if len(ka) < 3 or len(kb) < 3:
+        return False
+    if ka == kb or (min(len(ka), len(kb)) >= 5 and (ka in kb or kb in ka)):
+        return True
+    # 'Decanoic acid (Capric acid)' ↔ 'Capric acid' : 괄호 안·밖 따로도
+    pa = [_item_key(t) for t in re.split(r"[()/,]", a) if len(_item_key(t)) >= 5]
+    pb = [_item_key(t) for t in re.split(r"[()/,]", b) if len(_item_key(t)) >= 5]
+    if any(x == y or x in y or y in x for x in pa for y in pb):
+        return True
+    return difflib.SequenceMatcher(None, ka, kb).ratio() >= 0.85
+
+
 def _settle_match(c) -> list:
-    """정산서마다 같은 공급사·통관일(±10일) 원가계산서가 있는지."""
-    sheets = {}
-    near = []          # (통관일 ordinal, 공급사 글자, 원가계산서) — 날짜는 한 번만 읽어 둠 (정산서 × 원가계산서 수천 번 읽으면 몇 초)
-    for r in c.execute("SELECT filename, supplier, customs_date FROM cost_sheets GROUP BY filename"):
+    """정산서마다 같은 건의 원가계산서가 있는지 — 공급사·통관일(±10일)에 더해, 정산서에서 읽은 품목이 있으면 품목 이름도 맞아야 함
+    (같은 공급사에서 비슷한 날 여러 품목이 나눠 들어온 건을 서로 헷갈리지 않게)."""
+    import bisect
+    sheets, items = {}, {}
+    for r in c.execute("SELECT filename, supplier, customs_date, item FROM cost_sheets"):
         x = dict(r)
-        sheets[x["filename"]] = x
+        items.setdefault(x["filename"], []).append(x["item"] or "")
+        if x["filename"] not in sheets:
+            sheets[x["filename"]] = {k: x[k] for k in ("filename", "supplier", "customs_date")}
+    near = []          # (통관일 ordinal, 공급사 글자, 원가계산서) — 날짜는 한 번만 읽어 둠
+    for x in sheets.values():
         try:
             od = datetime.strptime(x["customs_date"], "%Y-%m-%d").toordinal()
         except (TypeError, ValueError):
             continue
         near.append((od, re.sub(r"[^a-z가-힣]", "", (x["supplier"] or "").lower()), x))
     near.sort(key=lambda t: t[0])
-    import bisect
     keys = [t[0] for t in near]
-    rows = [dict(s) for s in c.execute("SELECT id, filename, doc_date, supplier, status, cost_filename, error, extract != '' AS has_extract"
+    rows = [dict(s) for s in c.execute("SELECT id, filename, doc_date, supplier, status, cost_filename, error, extract"
                                          " FROM settlements ORDER BY doc_date DESC, id DESC")]
+    for s in rows:
+        ex = s.pop("extract") or ""
+        s["has_extract"] = 1 if ex else 0
+        try:
+            s["_items"] = [i.get("item") or "" for i in (json.loads(ex).get("items") or [])] if ex else []
+        except (ValueError, AttributeError):
+            s["_items"] = []
     auto_files = {s["cost_filename"] for s in rows if s["status"] == "auto" and s["cost_filename"]}
+    taken = {s["cost_filename"] for s in rows if s["status"] != "auto" and s["cost_filename"]}   # 이미 다른 정산서와 짝지은 원가계산서
 
     def find(s, skip=()):
         if not s["doc_date"]:
@@ -4290,19 +4322,32 @@ def _settle_match(c) -> list:
         except ValueError:
             return None
         sup = re.sub(r"[^a-z가-힣]", "", (s["supplier"] or "").lower())[:4]
+        best = None
         for od, xs, x in near[bisect.bisect_left(keys, sd - 10):bisect.bisect_right(keys, sd + 10)]:
             if x["filename"] in skip:
                 continue
-            if not sup or sup in xs or _sup_same(s["supplier"], x["supplier"]):
-                return x
-        return None
+            if sup and sup not in xs and not _sup_same(s["supplier"], x["supplier"]):
+                continue
+            if s["_items"]:   # 품목을 알면 품목이 하나라도 맞아야 같은 건
+                hit = sum(1 for a in s["_items"] if any(_item_same(a, b) for b in items.get(x["filename"], [])))
+                if not hit:
+                    continue
+            else:
+                hit = 0
+            score = (hit, -abs(od - sd))
+            if not best or score > best[0]:
+                best = (score, x)
+        return best[1] if best else None
     out = []
     for s in rows:
         hit = sheets.get(s["cost_filename"]) if s["cost_filename"] else None
         if not hit:
-            hit = find(s)
+            hit = find(s, taken)
         if s["status"] == "auto":   # 자동 작성 뒤에 회사 원가계산서(원가계산 폴더)가 올라왔는지
-            s["real"] = find(s, auto_files)
+            s["real"] = find(s, auto_files | taken)
+            if s["real"]:
+                taken.add(s["real"]["filename"])
+        s.pop("_items", None)
         s["cost"] = hit
         out.append(s)
     return out
