@@ -5932,7 +5932,67 @@ def cost_index(c) -> dict:
     rows = [dict(r) for r in c.execute("SELECT * FROM cost_sheets ORDER BY customs_date, id")]
     for r in cost_rows_preferred(rows):
         idx.setdefault(_item_key(item_base(r["item"])), []).append(r)
+    for src, target in cost_alias(c).items():     # 🔗 일계장 품목 이름 → 원가계산서 품목 (사람이 연결해 둔 것)
+        rows_t = idx.get(_item_key(item_base(target)))
+        if rows_t and src not in idx:
+            idx[src] = rows_t
     return idx
+
+
+def cost_alias(c) -> dict:
+    try:
+        return json.loads(get_setting(c, "cost_alias", "{}") or "{}")
+    except ValueError:
+        return {}
+
+
+def cost_ignore(c) -> dict:
+    try:
+        return json.loads(get_setting(c, "cost_ignore", "{}") or "{}")
+    except ValueError:
+        return {}
+
+
+def _miss_cat(reason: str) -> str:
+    if "팀허브에 없음" in reason:
+        return "nosheet"      # 그 통관 건 원가계산서가 안 올라옴
+    if "이 품목이 없음" in reason or "같은 품목 원가계산서 없음" in reason:
+        return "name"         # 원가계산서는 있는데 품목 이름이 다름 / 이 품목 원가계산서가 아예 없음
+    return "date"             # 날짜가 멀어 못 붙임
+
+
+@app.post("/api/costs/alias")
+def costs_alias(body: dict, user: dict = Depends(admin_user)):
+    """🔗 일계장 품목 → 원가계산서 품목 연결 (target 이 비면 연결 해제)."""
+    item, target = (body.get("item") or "").strip(), (body.get("target") or "").strip()
+    if not item:
+        raise HTTPException(400, "품목이 없습니다.")
+    with db() as c:
+        al = cost_alias(c)
+        k = _item_key(item_base(item))
+        if target:
+            al[k] = target
+        else:
+            al.pop(k, None)
+        set_setting(c, "cost_alias", json.dumps(al, ensure_ascii=False))
+    return {"ok": True}
+
+
+@app.post("/api/costs/ignore")
+def costs_ignore(body: dict, user: dict = Depends(admin_user)):
+    """🚫 원가 대조 안 함 (국내 매입·샘플 등 원가계산서가 없는 품목) / on=false 면 되돌림."""
+    item = (body.get("item") or "").strip()
+    if not item:
+        raise HTTPException(400, "품목이 없습니다.")
+    with db() as c:
+        ig = cost_ignore(c)
+        k = _item_key(item_base(item))
+        if body.get("on", True):
+            ig[k] = item
+        else:
+            ig.pop(k, None)
+        set_setting(c, "cost_ignore", json.dumps(ig, ensure_ascii=False))
+    return {"ok": True}
 
 
 _CODE_TOKEN = re.compile(r"\b[A-Za-z]{0,3}\d{5,}\b")
@@ -6092,16 +6152,22 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         years = [r[0] for r in c.execute("SELECT DISTINCT year FROM ledger ORDER BY year")]
         year = year if year in years else (years[-1] if years else datetime.now().year)
         led = [dict(r) for r in c.execute("SELECT * FROM ledger WHERE year = ? ORDER BY date, src_row", (year,))]
-    diff, missing, ok = [], [], 0
+        ignore = cost_ignore(c)
+        names = sorted({r[0] for r in c.execute("SELECT DISTINCT item FROM cost_sheets") if r[0]})
+    diff, missing, ok, n_ignored = [], [], 0, 0
     skip = lambda r: not r["buy_price"] or not r["supplier"] or any(w in r["supplier"] for w in ("켐코스", "이알씨")) \
         and not re.search(r"\d{6}", r["supplier"])
     for r in led:
         if skip(r):
             continue
+        if _item_key(item_base(r["item"])) in ignore:
+            n_ignored += 1
+            continue
         hit = cost_lookup(idx, r["item"], r["date"], r["supplier"])
         if not hit:
+            why = cost_miss_reason(idx, r["item"], r["date"], r["supplier"])
             missing.append({"date": r["date"], "company": r["company"], "item": r["item"], "customer": r["customer"],
-                            "supplier": r["supplier"], "buy_price": r["buy_price"], "qty": r["qty"]})
+                            "supplier": r["supplier"], "buy_price": r["buy_price"], "qty": r["qty"], "reason": why, "cat": _miss_cat(why)})
             continue
         pct = (r["buy_price"] - hit["landed"]) / hit["landed"] * 100 if hit["landed"] else 0
         if abs(pct) >= tol:
@@ -6113,9 +6179,38 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         else:
             ok += 1
     diff.sort(key=lambda x: -abs(x["amount"]))
+    # 못 찾은 줄 → 품목별로 묶음 (같은 품목이 여러 번 팔린 것은 한 줄) + 연결할 원가계산서 품목 후보
+    import difflib
+    groups = {}
+    for x in missing:
+        g = groups.setdefault(_item_key(item_base(x["item"])), {"item": x["item"], "n": 0, "amount": 0, "cats": {}, "reason": x["reason"],
+                                                               "suppliers": [], "first": x["date"], "last": x["date"]})
+        g["n"] += 1
+        g["amount"] += (x["buy_price"] or 0) * (x["qty"] or 0)
+        g["cats"][x["cat"]] = g["cats"].get(x["cat"], 0) + 1
+        if x["supplier"] and x["supplier"] not in g["suppliers"] and len(g["suppliers"]) < 4:
+            g["suppliers"].append(x["supplier"])
+        g["first"], g["last"] = min(g["first"], x["date"]), max(g["last"], x["date"])
+    low = {n.lower(): n for n in names}
+    for k, g in groups.items():
+        g["cat"] = max(g["cats"], key=g["cats"].get)
+        same = re.findall(r"그 원가계산서 품목: ([^)]*)", g["reason"])
+        sug = [t.strip() for t in same[0].split(",")] if same else []
+        sug += [low[m] for m in difflib.get_close_matches(item_base(g["item"]).lower(), list(low), n=6, cutoff=0.5)]
+        g["suggest"] = list(dict.fromkeys(x for x in sug if x))[:6]
+    grouped = sorted(groups.values(), key=lambda g: -g["amount"])
+    cats = {}
+    for x in missing:
+        cats[x["cat"]] = cats.get(x["cat"], 0) + 1
     return {"year": year, "years": years, "sheets": n_sheets[0], "first": n_sheets[2], "last": n_sheets[1],
             "items": len(idx), "ok": ok, "diff": diff[:500], "missing": missing[:500], "n_diff": len(diff),
-            "n_missing": len(missing), "tol": tol}
+            "n_missing": len(missing), "tol": tol, "groups": grouped[:400], "cats": cats, "n_ignored": n_ignored,
+            "ignored": list(ignore.values()), "aliases": cost_alias_list()}
+
+
+def cost_alias_list() -> list:
+    with db() as c:
+        return [{"key": k, "target": v} for k, v in cost_alias(c).items()]
 
 
 # ---- 📒 거래명세서로 일계장(매출액 · 매출품목 · 매입매출장) 만들기

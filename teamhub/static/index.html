@@ -3772,14 +3772,37 @@ async function drawCostCheck(year) {
         <td><small>${esc(x.cost_supplier)} ${esc(x.customs_date)} 통관${x.exact ? '' : ' <i class="muted">추정</i>'}<br><span class="muted">${esc(x.sheet)}</span></small></td></tr>`).join('')
         || `<tr><td colspan="10" class="empty">${d.sheets ? '원가계산서와 다른 매입단가가 없습니다. 👍' : '아직 올린 원가계산서가 없습니다. 🧮 원가계산서 올리기로 원가계산 폴더의 파일을 한꺼번에(Ctrl+A) 올려 주세요.'}</td></tr>`}
     </tbody></table></div>
-    ${d.n_missing ? `<details style="margin-top:10px" ${cc.miss ? 'open' : ''} id="ccMiss"><summary style="cursor:pointer;font-size:13px">원가계산서를 못 찾은 줄 ${d.n_missing}개 <small class="muted">(매입 금액 큰 순)</small></summary>
-      <div class="qscroll" style="max-height:400px;overflow:auto"><table class="an-table"><thead><tr><th>날짜</th><th>품목</th><th>매출처</th><th>매입처</th><th class="num">수량</th><th class="num">매입단가</th></tr></thead><tbody>
-      ${d.missing.slice().sort((a, b) => b.buy_price * b.qty - a.buy_price * a.qty).slice(0, 300).map(x => `<tr><td>${esc(x.date.slice(5))}</td><td>${esc(x.item)}</td><td>${esc(x.customer)}</td><td>${esc(x.supplier)}</td><td class="num">${kg(x.qty)}</td><td class="num">${won(x.buy_price)}</td></tr>`).join('')}
+    ${d.n_missing || d.n_ignored ? `<details style="margin-top:10px" ${cc.miss ? 'open' : ''} id="ccMiss"><summary style="cursor:pointer;font-size:13px">원가계산서를 못 찾은 줄 ${d.n_missing}개 → <b>품목 ${d.groups.length}개</b>로 묶음 <small class="muted">(매입 금액 큰 순)</small></summary>
+      <div class="muted" style="font-size:12px;line-height:1.7;margin:6px 0">
+        ① <b>원가계산서가 TeamHub에 없음 ${d.cats.nosheet || 0}줄</b> — 그 통관 건 원가계산서를 📁 원가계산 폴더 올리기로 올리면 풀립니다.
+        <br>② <b>품목 이름이 다름 / 이 품목 원가계산서 없음 ${d.cats.name || 0}줄</b> — 🔗 연결에서 원가계산서의 같은 품목을 고르면 앞으로 그 이름으로 찾습니다. 국내 매입·샘플처럼 원가계산서가 없는 품목은 🚫 대조 안 함.
+        <br>③ <b>날짜가 멀어 못 붙임 ${d.cats.date || 0}줄</b> — 일계장 매입처 칸의 통관일(예: LYS 260915)이 원가계산서 통관일과 맞는지 확인하세요.
+        ${d.n_ignored ? `<br>🚫 대조 안 함: ${d.n_ignored}줄 (${d.ignored.slice(0, 8).map(n => `${esc(n)} <a href="#" data-unig="${esc(n)}">되돌리기</a>`).join(', ')}${d.ignored.length > 8 ? ' …' : ''})` : ''}
+        ${d.aliases.length ? `<br>🔗 연결해 둔 품목 ${d.aliases.length}개` : ''}</div>
+      <div class="qscroll" style="max-height:480px;overflow:auto"><table class="an-table"><thead><tr><th>품목 (일계장)</th><th class="num">줄</th><th class="num">매입 금액</th><th></th><th>이유</th></tr></thead><tbody>
+      ${d.groups.map((g, i) => `<tr><td><b>${esc(g.item)}</b><br><small class="muted">${esc(g.first.slice(5))}~${esc(g.last.slice(5))} · ${esc(g.suppliers.join(', '))}</small></td><td class="num">${g.n}</td><td class="num">${won(g.amount)}</td>
+        <td style="white-space:nowrap">${g.cat === 'nosheet' ? '' : `<select data-alsel="${i}" style="width:auto;max-width:200px"><option value="">🔗 원가계산서 품목…</option>${g.suggest.map(n => `<option>${esc(n)}</option>`).join('')}<option value="?">직접 입력…</option></select>`}
+          <button class="btn sm" data-ig="${i}" title="국내 매입·샘플 등 원가계산서가 없는 품목 — 원가 대조에서 뺌">🚫 대조 안 함</button></td>
+        <td><small class="${g.cat === 'nosheet' ? '' : 'muted'}">${['nosheet', 'name', 'date'].indexOf(g.cat) + 1 ? '①②③'[['nosheet', 'name', 'date'].indexOf(g.cat)] : ''} ${esc(g.reason)}</small></td></tr>`).join('')}
       </tbody></table></div></details>` : ''}`;
   $('#ccTol').onchange = e => { cc.tol = +e.target.value; drawCostCheck(year); };
   drawSettlements($('#ccSettle'), () => drawCostCheck(year));
   $('#ccMake').onclick = () => openCostMake(() => drawCostCheck(year));
   if ($('#ccMiss')) $('#ccMiss').ontoggle = e => { cc.miss = e.target.open; };
+  $$('[data-alsel]', box).forEach(sel => sel.onchange = async () => {
+    const g = d.groups[+sel.dataset.alsel]; let target = sel.value;
+    if (target === '?') target = (prompt(`'${g.item}' 을(를) 원가계산서의 어느 품목으로 찾을까요? (원가계산서에 적힌 품목 이름)`) || '').trim();
+    if (!target) { sel.value = ''; return; }
+    await api('/api/costs/alias', {method: 'POST', body: {item: g.item, target}});
+    toast(`🔗 '${g.item}' → '${target}' 로 연결했습니다.`); drawCostCheck(year);
+  });
+  $$('[data-ig]', box).forEach(b => b.onclick = async () => {
+    const g = d.groups[+b.dataset.ig];
+    if (!confirm(`'${g.item}' 은(는) 원가계산서와 대조하지 않을까요? (${g.n}줄 — 국내 매입·샘플 등)\n나중에 되돌릴 수 있습니다.`)) return;
+    await api('/api/costs/ignore', {method: 'POST', body: {item: g.item, on: true}}); drawCostCheck(year);
+  });
+  $$('[data-unig]', box).forEach(a => a.onclick = async e => { e.preventDefault();
+    await api('/api/costs/ignore', {method: 'POST', body: {item: a.dataset.unig, on: false}}); drawCostCheck(year); });
   const upCosts = async (files, skipped = 0) => {
     let ok = 0; const errs = [];
     const msg = box.querySelector('.muted');
