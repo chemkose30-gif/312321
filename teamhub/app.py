@@ -6093,13 +6093,48 @@ COST_DATE_TOL = 2      # 매입처·통관일자 칸 날짜와 원가계산서 �
 COST_DATE_TOL_SUP = 7  # 공급사 이름까지 맞으면 이만큼 (일계장엔 입고일, 원가계산서엔 통관일을 적어 며칠 차이 나는 경우)
 
 
+def _cost_by_sale(idx: dict, item: str, sale_date: str, hint: str) -> Optional[dict]:
+    """이름이 원가계산서와 달라도: 매입처 칸의 공급사가 맞는 원가계산서 중 판매일 전 180일 ~ 뒤 45일에 통관된 것에서
+    이름이 꽤 비슷한 품목(0.7 이상 또는 3글자 넘는 단어가 겹침) — 가장 최근 통관 건. '추정'."""
+    import difflib
+    words = [w for w in re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", hint or "", flags=re.I).split() if len(w) >= 2]
+    if not words or not sale_date:
+        return None
+    try:
+        sd = datetime.strptime(sale_date, "%Y-%m-%d")
+    except ValueError:
+        return None
+    lo, hi = (sd - timedelta(days=180)).strftime("%Y-%m-%d"), (sd + timedelta(days=45)).strftime("%Y-%m-%d")
+    key = _item_key(item_base(item))
+    common = {"acid", "extract", "natural", "alcohol", "ester", "ethyl", "methyl", "oil", "oils", "base", "flavor", "flavour",
+              "powder", "liquid", "solution", "food", "grade", "pure", "synthetic", "absolute", "resinoid", "acetate", "aldehyde"}
+    toks = {t for t in re.findall(r"[a-z가-힣]{4,}", item_base(item).lower()) if t not in common}
+    core = lambda n: _item_key(" ".join(t for t in re.findall(r"[a-z0-9가-힣]+", item_base(n).lower()) if t not in common))
+    key = core(item) or key      # 'acid' 같은 흔한 말은 빼고 비교 (capric acid ≠ lauric acid)
+    best = None
+    for d, rows in _cc(idx)["bydate"].items():
+        if not (lo <= (d or "") <= hi):
+            continue
+        for x in rows:
+            if not any(_sup_same(w, x["supplier"] or "") or w[:4].lower() in (x["supplier"] or "").lower() for w in words):
+                continue
+            r = difflib.SequenceMatcher(None, key, core(x["item"]) or _item_key(item_base(x["item"]))).ratio()
+            if toks & {t for t in re.findall(r"[a-z가-힣]{4,}", item_base(x["item"]).lower()) if t not in common}:
+                r = max(r, 0.75)
+            if r >= 0.7:
+                score = (round(r, 1), d if d <= sale_date else "")   # 비슷한 정도, 그다음 판매 전 가장 최근 통관
+                if not best or score > best[0]:
+                    best = (score, x)
+    return {**best[1], "exact": False, "name_guess": True} if best else None
+
+
 def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optional[dict]:
     """판매 줄 → 원가계산서 줄. hint(이카운트 통관일자 'Hocheng 260102' / 일계장 매입처 'LYS 260915')에 날짜가 있으면
     그 날짜 ±COST_DATE_TOL일 안의 원가계산서만 (없으면 못 붙임 — 다른 통관 건에 잘못 붙지 않게).
     날짜가 없으면 공급사가 맞는 것 중 판매일 전 1년 안(선납 판매는 판매일 뒤 45일까지)에 통관된 가장 가까운 것."""
     cand = _cost_cands(idx, item)
     if not cand:
-        return _cost_by_hint(idx, item, hint)
+        return _cost_by_hint(idx, item, hint) or _cost_by_sale(idx, item, sale_date, hint)
     word = re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", hint or "", flags=re.I).split()
     words = [w for w in word if len(w) >= 2]
     match = lambda x: any(_sup_same(w, x["supplier"] or "") or w[:4].lower() in (x["supplier"] or "").lower() for w in words)
@@ -6117,7 +6152,9 @@ def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optiona
                           for i, x in enumerate(cand) if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "") and sup_ok(x))
             if near and near[0][0] <= (COST_DATE_TOL if (guess or not words) else COST_DATE_TOL_SUP):
                 return {**near[0][2], **tag, "exact": near[0][0] == 0, "gap": near[0][0]}
-            return None
+            if guess or not words:
+                return None
+            tag = {**tag, "date_guess": True}   # 매입처 칸 날짜와 맞는 통관 건이 없음 → 같은 공급사의 판매일 근처 통관 건 (추정)
     if not sale_date:
         pool = [x for x in cand if sup_ok(x)]
         return {**pool[-1], **tag, "exact": False} if pool else None
@@ -6147,7 +6184,7 @@ def _cost_by_hint(idx: dict, item: str, hint: str) -> Optional[dict]:
     toks = {t for t in re.findall(r"[a-z가-힣]{3,}", item_base(item).lower())}
     best = None
     bydate = _cc(idx)["bydate"]
-    near = [x for k in range(-COST_DATE_TOL, COST_DATE_TOL + 1) for x in bydate.get((cd + timedelta(days=k)).strftime("%Y-%m-%d"), [])]
+    near = [x for k in range(-COST_DATE_TOL_SUP, COST_DATE_TOL_SUP + 1) for x in bydate.get((cd + timedelta(days=k)).strftime("%Y-%m-%d"), [])]
     for x in near:
         if not any(_sup_same(w, x["supplier"] or "") or w[:4].lower() in (x["supplier"] or "").lower() for w in words):
             continue
@@ -6237,7 +6274,7 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
                          "supplier": r["supplier"], "qty": r["qty"], "buy_price": r["buy_price"], "landed": hit["landed"],
                          "pct": pct, "amount": (r["buy_price"] - hit["landed"]) * (r["qty"] or 0),
                          "sheet": hit["filename"], "customs_date": hit["customs_date"], "exact": hit["exact"],
-                         "cost_supplier": hit["supplier"]})
+                         "cost_supplier": hit["supplier"], "guess": "date" if hit.get("date_guess") else "name" if hit.get("name_guess") else ""})
         else:
             ok += 1
     diff.sort(key=lambda x: -abs(x["amount"]))
