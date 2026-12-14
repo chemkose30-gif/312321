@@ -5966,11 +5966,43 @@ def cost_index(c) -> dict:
     rows = [dict(r) for r in c.execute("SELECT * FROM cost_sheets ORDER BY customs_date, id")]
     for r in cost_rows_preferred(rows):
         idx.setdefault(_item_key(item_base(r["item"])), []).append(r)
+    global _SUP_ALIAS
+    _SUP_ALIAS = cost_sup_alias(c)
     for src, target in cost_alias(c).items():     # 🔗 일계장 품목 이름 → 원가계산서 품목 (사람이 연결해 둔 것)
         rows_t = idx.get(_item_key(item_base(target)))
         if rows_t and src not in idx:
             idx[src] = rows_t
     return idx
+
+
+_SUP_ALIAS = {}   # 일계장 매입처 단어(소문자) → 원가계산서 공급사 (예: 'zjc' → 'Zhejiang Jiacheng') — cost_index 때 읽음
+
+
+def _sup_alias_words(words: list) -> list:
+    return [_SUP_ALIAS.get(w.lower(), w) for w in words]
+
+
+def cost_sup_alias(c) -> dict:
+    try:
+        return json.loads(get_setting(c, "cost_sup_alias", "{}") or "{}")
+    except ValueError:
+        return {}
+
+
+@app.post("/api/costs/sup-alias")
+def costs_sup_alias(body: dict, user: dict = Depends(admin_user)):
+    """🏢 일계장 매입처의 공급사 이름(예: ZJC) = 원가계산서 공급사(예: Zhejiang Jiacheng) — 같은 회사. supplier 가 비면 해제."""
+    w, sup = (body.get("word") or "").strip(), (body.get("supplier") or "").strip()
+    if not w:
+        raise HTTPException(400, "매입처 이름이 없습니다.")
+    with db() as c:
+        al = cost_sup_alias(c)
+        if sup:
+            al[w.lower()] = sup
+        else:
+            al.pop(w.lower(), None)
+        set_setting(c, "cost_sup_alias", json.dumps(al, ensure_ascii=False))
+    return {"ok": True}
 
 
 def cost_alias(c) -> dict:
@@ -6031,6 +6063,8 @@ def costs_line_link(body: dict, user: dict = Depends(admin_user)):
 
 
 def _miss_cat(reason: str) -> str:
+    if reason.startswith("공급사가 다름"):
+        return "sup"
     if "날짜가 맞는지" in reason or "판매일과 멀어" in reason:
         return "date"         # 같은 품목 원가계산서는 있는데 날짜가 안 맞음
     if "팀허브에 없음" in reason:
@@ -6132,6 +6166,7 @@ def _cost_by_sale(idx: dict, item: str, sale_date: str, hint: str) -> Optional[d
     이름이 꽤 비슷한 품목(0.7 이상 또는 3글자 넘는 단어가 겹침) — 가장 최근 통관 건. '추정'."""
     import difflib
     words = [w for w in re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", hint or "", flags=re.I).split() if len(w) >= 2]
+    words = _sup_alias_words(words)
     if not words or not sale_date:
         return None
     try:
@@ -6171,6 +6206,7 @@ def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optiona
         return _cost_by_hint(idx, item, hint) or _cost_by_sale(idx, item, sale_date, hint)
     word = re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", hint or "", flags=re.I).split()
     words = [w for w in word if len(w) >= 2]
+    words = _sup_alias_words(words)
     match = lambda x: any(_sup_same(w, x["supplier"] or "") or w[:4].lower() in (x["supplier"] or "").lower() for w in words)
     guess = bool(words) and not any(match(x) for x in cand)   # 통관일자 칸 글자가 어느 공급사와도 안 맞음 → 공급사 무시하고 찾되 표시
     sup_ok = (lambda x: True) if (not words or guess) else match
@@ -6208,6 +6244,7 @@ def _cost_by_hint(idx: dict, item: str, hint: str) -> Optional[dict]:
     import difflib
     m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)", hint or "")
     words = [w for w in re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", hint or "", flags=re.I).split() if len(w) >= 2]
+    words = _sup_alias_words(words)
     if not m or not words:
         return None
     try:
@@ -6250,6 +6287,10 @@ def cost_miss_reason(idx: dict, item: str, sale_date: str, hint: str = "") -> st
             dated = [x for x in cand if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "")]
             if dated:
                 x = min(dated, key=lambda x: abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days))
+                hw = [w for w in re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", hint or "", flags=re.I).split() if len(w) >= 2]
+                if hw and abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days) <= COST_DATE_TOL_SUP:
+                    return (f"공급사가 다름: 매입처 '{hw[0]}' ↔ 원가계산서 '{x['supplier']}' {x['customs_date']} 통관 "
+                            f"— 같은 회사면 🏢 같은 회사로 연결")
                 return (f"{d} ±{COST_DATE_TOL_SUP}일 통관 원가계산서에 이 품목이 없음 "
                         f"(가장 가까운 {x['supplier']} {x['customs_date']} — 날짜가 맞는지 확인)")
         except ValueError:
@@ -6361,6 +6402,8 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
             if len(sheets_out) >= 8:
                 break
         g["sheets"] = sheets_out
+        mm = re.match(r"공급사가 다름: 매입처 '([^']+)' ↔ 원가계산서 '([^']+)'", g["reason"])
+        g["sup_pair"] = [mm[1], mm[2]] if mm else None
     grouped = sorted(groups.values(), key=lambda g: -g["amount"])
     cats = {}
     for x in missing:
