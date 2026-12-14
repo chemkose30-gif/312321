@@ -3780,15 +3780,21 @@ async function drawCostCheck(year) {
         ${d.n_ignored ? `<br>🚫 대조 안 함: ${d.n_ignored}줄 (${d.ignored.slice(0, 8).map(n => `${esc(n)} <a href="#" data-unig="${esc(n)}">되돌리기</a>`).join(', ')}${d.ignored.length > 8 ? ' …' : ''})` : ''}
         ${d.aliases.length ? `<br>🔗 연결해 둔 품목 ${d.aliases.length}개` : ''}</div>
       <div class="qscroll" style="max-height:480px;overflow:auto"><table class="an-table"><thead><tr><th>품목 (일계장)</th><th class="num">줄</th><th class="num">매입 금액</th><th></th><th>이유</th></tr></thead><tbody>
-      ${d.groups.map((g, i) => `<tr><td><b>${esc(g.item)}</b><br><small class="muted">${esc(g.first.slice(5))}~${esc(g.last.slice(5))} · ${esc(g.suppliers.join(', '))}</small></td><td class="num">${g.n}</td><td class="num">${won(g.amount)}</td>
+      ${d.groups.map((g, i) => `<tr><td><b>${esc(g.item)}</b><br><a href="#" data-lines="${i}" style="font-size:12px">▸ 출고 ${g.n}건 보기</a> <small class="muted">${esc(g.first.slice(5))}~${esc(g.last.slice(5))}</small></td><td class="num">${g.n}</td><td class="num">${won(g.amount)}</td>
         <td style="white-space:nowrap">${g.cat === 'nosheet' ? '' : `<select data-alsel="${i}" style="width:auto;max-width:200px"><option value="">🔗 원가계산서 품목…</option>${g.suggest.map(n => `<option>${esc(n)}</option>`).join('')}<option value="?">직접 입력…</option></select>`}
           <button class="btn sm" data-ig="${i}" title="국내 매입·샘플 등 원가계산서가 없는 품목 — 원가 대조에서 뺌">🚫 대조 안 함</button></td>
-        <td><small class="${g.cat === 'nosheet' ? '' : 'muted'}">${['nosheet', 'name', 'date'].indexOf(g.cat) + 1 ? '①②③'[['nosheet', 'name', 'date'].indexOf(g.cat)] : ''} ${esc(g.reason)}</small></td></tr>`).join('')}
+        <td><small class="${g.cat === 'nosheet' ? '' : 'muted'}">${['nosheet', 'name', 'date'].indexOf(g.cat) + 1 ? '①②③'[['nosheet', 'name', 'date'].indexOf(g.cat)] : ''} ${esc(g.reason)}</small></td></tr>
+        <tr data-linesrow="${i}" hidden><td colspan="5" style="background:var(--bg)"><table class="an-table" style="font-size:12px"><thead><tr><th>출고일</th><th>회사</th><th>매출처</th><th>매입처 (일계장)</th><th>통관일 (매입처 칸)</th><th class="num">수량</th><th class="num">매입단가</th><th>못 찾은 이유</th></tr></thead><tbody>
+          ${(g.lines || []).map(l => `<tr><td>${esc(l.date)}</td><td>${esc(l.company)}</td><td>${esc(l.customer)}</td><td>${esc(l.supplier)}</td><td>${l.customs ? esc(l.customs) : '<span class="down">없음</span>'}</td><td class="num">${kg(l.qty)}</td><td class="num">${won(l.buy_price)}</td><td><small class="muted">${esc(l.reason)}</small></td></tr>`).join('')}
+          ${g.n > (g.lines || []).length ? `<tr><td colspan="8" class="muted">… 외 ${g.n - g.lines.length}건</td></tr>` : ''}</tbody></table></td></tr>`).join('')}
       </tbody></table></div></details>` : ''}`;
   $('#ccTol').onchange = e => { cc.tol = +e.target.value; drawCostCheck(year); };
   drawSettlements($('#ccSettle'), () => drawCostCheck(year));
   $('#ccMake').onclick = () => openCostMake(() => drawCostCheck(year));
   if ($('#ccMiss')) $('#ccMiss').ontoggle = e => { cc.miss = e.target.open; };
+  $$('[data-lines]', box).forEach(a => a.onclick = e => { e.preventDefault();
+    const tr = $(`[data-linesrow="${a.dataset.lines}"]`, box); tr.hidden = !tr.hidden;
+    a.textContent = (tr.hidden ? '▸' : '▾') + a.textContent.slice(1); });
   $$('[data-alsel]', box).forEach(sel => sel.onchange = async () => {
     const g = d.groups[+sel.dataset.alsel]; let target = sel.value;
     if (target === '?') target = (prompt(`'${g.item}' 을(를) 원가계산서의 어느 품목으로 찾을까요? (원가계산서에 적힌 품목 이름)`) || '').trim();

@@ -6187,6 +6187,11 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
                                                                "suppliers": [], "first": x["date"], "last": x["date"]})
         g["n"] += 1
         g["amount"] += (x["buy_price"] or 0) * (x["qty"] or 0)
+        m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)", x["supplier"] or "")   # 일계장 매입처 칸의 통관일 (예: LYS 260915)
+        if len(g.setdefault("lines", [])) < 60:
+            g["lines"].append({"date": x["date"], "company": x["company"], "customer": x["customer"], "supplier": x["supplier"],
+                               "customs": f"20{m[1]}-{m[2]}-{m[3]}" if m else "", "qty": x["qty"], "buy_price": x["buy_price"],
+                               "reason": x["reason"]})
         g["cats"][x["cat"]] = g["cats"].get(x["cat"], 0) + 1
         if x["supplier"] and x["supplier"] not in g["suppliers"] and len(g["suppliers"]) < 4:
             g["suppliers"].append(x["supplier"])
