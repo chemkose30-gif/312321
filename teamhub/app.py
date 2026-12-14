@@ -9741,6 +9741,9 @@ def _doc_index_update(c, budget: float = 0) -> bool:
             dated = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}" if m else ""
         c.execute("INSERT OR REPLACE INTO doc_index (src, sid, kind, filename, dated, items, text) VALUES (?, ?, ?, ?, ?, ?, ?)",
                   (src, sid, kind, str(fname).split("/")[-1], dated, json.dumps(items, ensure_ascii=False), text if kind else ""))
+        c.commit()               # 한 장마다 바로 저장 — 몇천 장을 한 번에 잡고 있으면 그동안 원가계산서 저장 등 다른 쓰기가 다 막힘
+        if not budget:
+            time.sleep(0.05)     # 뒤에서 돌 때는 사이사이 쉬어 화면 요청이 먼저
     return True
 
 
