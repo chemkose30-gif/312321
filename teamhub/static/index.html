@@ -4173,9 +4173,9 @@ async function openCostMake(after, prefill, settleId) {
           const tr = hit || ($('#cmFees', bg).insertAdjacentHTML('beforeend', feeRows([fe.name])), $$('#cmFees .row', bg).pop());
           $('[name=famt]', tr).value = fe.amount || ''; $('[name=ffx]', tr).value = fe.amount_fx || '';
         }
-        // 송금전신료는 은행 비용이라 정산서에 없음 → 비어 있으면 8,000원
+        // 송금전신료는 은행 비용이라 정산서에 없음 → 비어 있으면 8,000원 (송금수수료와는 다른 항목)
         let feeAdded = false;
-        const rr = $$('#cmFees .row', bg).filter(r => /송금|전신/.test($('[name=fname]', r).value));
+        const rr = $$('#cmFees .row', bg).filter(r => /전\s*신/.test($('[name=fname]', r).value));
         if (!rr.some(r => +$('[name=famt]', r).value)) {
           let r = rr[0];
           if (!r) { $('#cmFees', bg).insertAdjacentHTML('afterbegin', feeRows(['송금전신료'])); r = $('#cmFees .row', bg); }

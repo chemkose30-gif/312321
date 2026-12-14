@@ -3867,7 +3867,7 @@ async def costs_upload(file: UploadFile = File(...), user: dict = Depends(upload
 # ---- ✏ 원가계산서 만들기: 송금(외화 단가 × 송금환율) + 통관(관세·통관수수료·인지대) → 품목별 수입단가(원/kg)
 import math
 
-COST_FEES = ("송금전신료", "T.H.C", "CFS Charge", "Document Fee", "B.A.F", "C.A.F", "Container Cleaning", "C.R.C", "E.B.S",
+COST_FEES = ("송금수수료", "송금전신료", "T.H.C", "CFS Charge", "Document Fee", "B.A.F", "C.A.F", "Container Cleaning", "C.R.C", "E.B.S",
              "E.R.S", "Low Sulfur Surcharge", "PSS", "Wharfage", "Handling Charge", "Drayage", "Freight Charge", "창고료", "운송료",
              "취급수수료", "통관수수료")
 COST_PREFIX = {"이알씨": "ERC", "켐코스": "CKS"}
@@ -4684,11 +4684,11 @@ REMIT_FEE = 8000   # 송금전신료 — 은행에서 내는 돈이라 정산서
 
 
 def with_remit_fee(fees: list) -> list:
-    """정산서에서 읽은 통관수수료에 송금전신료가 없으면 8,000원을 더함."""
+    """정산서에서 읽은 통관수수료에 송금전신료가 없으면 8,000원을 더함 (송금수수료와는 다른 항목)."""
     fees = [{**f, "name": ai_mail.fee_name(f.get("name") or "")} for f in fees]
-    if any(re.search(r"송금|전신", f.get("name") or "") and (f.get("amount") or 0) for f in fees):
-        return fees
-    return [x for x in fees if not re.search(r"송금|전신", x.get("name") or "")] + [{"name": "송금전신료", "amount": REMIT_FEE}]
+    if any(re.search(r"전\s*신", f.get("name") or "") and (f.get("amount") or f.get("amount_fx") or 0) for f in fees):
+        return fees      # 송금수수료는 다른 항목 — 전신료만 봄
+    return [x for x in fees if not re.search(r"전\s*신", x.get("name") or "")] + [{"name": "송금전신료", "amount": REMIT_FEE}]
 
 
 def settle_auto_run():

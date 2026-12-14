@@ -146,8 +146,9 @@ COST_SYSTEM = """당신은 향료·화학 원료 수입 회사(이알씨/켐코�
 - items: 품목마다 — item(제품명 원문), qty(순중량 kg 합계, 같은 품목은 합침), unit_fx(외화 단가/kg), duty(그 품목 관세 원, 부가세 아님),
   stamp_food(식품검역 인지대 원), stamp_chem(화학물질 인지대 원).
 - fees: 통관·물류 비용을 **부가세를 뺀 공급가액**으로, 서류에 나온 항목별로. 이름은 가능하면 이 표준 이름을 씀:
-  송금전신료, Wharfage, T.H.C, CFS Charge, Container Cleaning, Document Fee, B.A.F, C.A.F, C.R.C, E.B.S, E.R.S, Low Sulfur Surcharge,
+  송금수수료, 송금전신료, Wharfage, T.H.C, CFS Charge, Container Cleaning, Document Fee, B.A.F, C.A.F, C.R.C, E.B.S, E.R.S, Low Sulfur Surcharge,
   PSS, Handling Charge, Drayage, Freight Charge, 창고료, 운송료, 취급수수료, 통관수수료.
+  - 송금수수료(은행 송금 수수료)와 송금전신료(전신료)는 다른 항목입니다 — 둘 다 있으면 따로 적으세요.
   - Freight Charge(해상·항공 운임, O/F, A/F): FOB·EXW 건처럼 운임을 우리가 포워더에게 내면 서류에 나옴 — 있으면 반드시 넣으세요.
     공급사 인보이스가 같이 있고 상품 금액과 따로 Freight(운임)·Insurance(보험료)가 적혀 있으면 그것도 넣습니다.
     정산서와 인보이스에 같은 운임이 둘 다 있으면 한 번만 넣으세요.
