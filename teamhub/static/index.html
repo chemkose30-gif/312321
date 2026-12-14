@@ -3782,7 +3782,7 @@ async function drawCostCheck(year) {
         ${d.aliases.length ? `<br>🔗 연결해 둔 품목 ${d.aliases.length}개` : ''}</div>
       <div class="qscroll" style="max-height:480px;overflow:auto"><table class="an-table"><thead><tr><th>품목 (일계장)</th><th class="num">줄</th><th class="num">매입 금액</th><th></th><th>이유</th></tr></thead><tbody>
       ${d.groups.map((g, i) => `<tr><td><b>${esc(g.item)}</b><br><a href="#" data-lines="${i}" style="font-size:12px">▸ 출고 ${g.n}건 보기</a> <small class="muted">${esc(g.first.slice(5))}~${esc(g.last.slice(5))}</small></td><td class="num">${g.n}</td><td class="num">${won(g.amount)}</td>
-        <td style="white-space:nowrap">${g.cat === 'nosheet' ? '' : `<select data-alsel="${i}" style="width:auto;max-width:200px"><option value="">🔗 원가계산서 품목…</option>${g.suggest.map(n => `<option>${esc(n)}</option>`).join('')}<option value="?">직접 입력…</option></select>`}
+        <td style="white-space:nowrap">${(g.sheets || []).length ? `<select data-shsel="${i}" style="width:auto;max-width:260px;margin-bottom:3px" title="이 품목의 출고 ${g.n}건을 고른 원가계산서로 붙입니다 (통관일이 달라 자동으로 못 붙인 것)"><option value="">📄 이 원가계산서로 붙이기…</option>${g.sheets.map((x, j) => `<option value="${j}">${esc(x.customs_date)} ${esc(x.supplier)} · ${esc(x.item)} (${won(x.landed)}원${x.gap ? `, ${x.gap}일 차이` : ''})</option>`).join('')}</select><br>` : ''}${g.cat === 'nosheet' ? '' : `<select data-alsel="${i}" style="width:auto;max-width:200px"><option value="">🔗 원가계산서 품목…</option>${g.suggest.map(n => `<option>${esc(n)}</option>`).join('')}<option value="?">직접 입력…</option></select>`}
           <button class="btn sm" data-ig="${i}" title="국내 매입·샘플 등 원가계산서가 없는 품목 — 원가 대조에서 뺌">🚫 대조 안 함</button></td>
         <td><small class="${g.cat === 'nosheet' ? '' : 'muted'}">${['nosheet', 'name', 'date'].indexOf(g.cat) + 1 ? '①②③'[['nosheet', 'name', 'date'].indexOf(g.cat)] : ''} ${esc(g.reason)}</small></td></tr>
         <tr data-linesrow="${i}" hidden><td colspan="5" style="background:var(--bg)"><table class="an-table" style="font-size:12px"><thead><tr><th>출고일</th><th>회사</th><th>매출처</th><th>매입처 (일계장)</th><th>통관일 (매입처 칸)</th><th class="num">수량</th><th class="num">매입단가</th><th>못 찾은 이유</th></tr></thead><tbody>
@@ -3800,6 +3800,12 @@ async function drawCostCheck(year) {
   $$('[data-lines]', box).forEach(a => a.onclick = e => { e.preventDefault();
     const tr = $(`[data-linesrow="${a.dataset.lines}"]`, box); tr.hidden = !tr.hidden;
     a.textContent = (tr.hidden ? '▸' : '▾') + a.textContent.slice(1); });
+  $$('[data-shsel]', box).forEach(sel => sel.onchange = async () => {
+    const g = d.groups[+sel.dataset.shsel], x = g.sheets[+sel.value]; if (!x) return;
+    await api('/api/costs/line-link', {method: 'POST', body: {filename: x.filename, sheet_item: x.item,
+      lines: (g.lines || []).map(l => ({date: l.date, item: g.item, supplier: l.supplier}))}});
+    toast(`📄 '${g.item}' 출고 ${(g.lines || []).length}건을 ${x.customs_date} ${x.supplier} 원가계산서에 붙였습니다.`); drawCostCheck(year);
+  });
   $$('[data-alsel]', box).forEach(sel => sel.onchange = async () => {
     const g = d.groups[+sel.dataset.alsel]; let target = sel.value;
     if (target === '?') target = (prompt(`'${g.item}' 을(를) 원가계산서의 어느 품목으로 찾을까요? (원가계산서에 적힌 품목 이름)`) || '').trim();

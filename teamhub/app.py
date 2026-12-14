@@ -5969,7 +5969,36 @@ def costs_skip_sup(body: dict, user: dict = Depends(admin_user)):
     return {"ok": True, "words": words}
 
 
+def cost_line_links(c) -> dict:
+    try:
+        return json.loads(get_setting(c, "cost_line_link", "{}") or "{}")
+    except ValueError:
+        return {}
+
+
+def _line_key(date: str, item: str, supplier: str) -> str:
+    return f"{date}|{_item_key(item_base(item))}|{(supplier or '').strip()}"
+
+
+@app.post("/api/costs/line-link")
+def costs_line_link(body: dict, user: dict = Depends(admin_user)):
+    """📄 일계장 줄(들) → 이 원가계산서 줄로 붙임 (통관일이 달라 자동으로 못 붙인 것). filename 이 비면 해제."""
+    fn, it = (body.get("filename") or "").strip(), (body.get("sheet_item") or "").strip()
+    with db() as c:
+        links = cost_line_links(c)
+        for l in body.get("lines") or []:
+            k = _line_key(l.get("date") or "", l.get("item") or "", l.get("supplier") or "")
+            if fn:
+                links[k] = {"filename": fn, "item": it}
+            else:
+                links.pop(k, None)
+        set_setting(c, "cost_line_link", json.dumps(dict(list(links.items())[-5000:]), ensure_ascii=False))
+    return {"ok": True}
+
+
 def _miss_cat(reason: str) -> str:
+    if "날짜가 맞는지" in reason or "판매일과 멀어" in reason:
+        return "date"         # 같은 품목 원가계산서는 있는데 날짜가 안 맞음
     if "팀허브에 없음" in reason:
         return "nosheet"      # 그 통관 건 원가계산서가 안 올라옴
     if "이 품목이 없음" in reason or "같은 품목 원가계산서 없음" in reason:
@@ -6061,6 +6090,7 @@ def _cost_cands_raw(idx: dict, item: str) -> list:
 
 
 COST_DATE_TOL = 2      # 매입처·통관일자 칸 날짜와 원가계산서 통관일이 이만큼(일) 안이면 같은 건
+COST_DATE_TOL_SUP = 7  # 공급사 이름까지 맞으면 이만큼 (일계장엔 입고일, 원가계산서엔 통관일을 적어 며칠 차이 나는 경우)
 
 
 def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optional[dict]:
@@ -6085,8 +6115,8 @@ def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optiona
         if cd:
             near = sorted((abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days), i, x)
                           for i, x in enumerate(cand) if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "") and sup_ok(x))
-            if near and near[0][0] <= COST_DATE_TOL:
-                return {**near[0][2], **tag, "exact": near[0][0] == 0}
+            if near and near[0][0] <= (COST_DATE_TOL if (guess or not words) else COST_DATE_TOL_SUP):
+                return {**near[0][2], **tag, "exact": near[0][0] == 0, "gap": near[0][0]}
             return None
     if not sale_date:
         pool = [x for x in cand if sup_ok(x)]
@@ -6149,7 +6179,7 @@ def cost_miss_reason(idx: dict, item: str, sale_date: str, hint: str = "") -> st
             dated = [x for x in cand if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "")]
             if dated:
                 x = min(dated, key=lambda x: abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days))
-                return (f"{d} ±{COST_DATE_TOL}일 통관 원가계산서에 이 품목이 없음 "
+                return (f"{d} ±{COST_DATE_TOL_SUP}일 통관 원가계산서에 이 품목이 없음 "
                         f"(가장 가까운 {x['supplier']} {x['customs_date']} — 날짜가 맞는지 확인)")
         except ValueError:
             pass
@@ -6170,6 +6200,10 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         led = [dict(r) for r in c.execute("SELECT * FROM ledger WHERE year = ? ORDER BY date, src_row", (year,))]
         ignore = cost_ignore(c)
         skip_sup = cost_skip_sup(c)
+        links = cost_line_links(c)
+        sheet_rows = {}
+        for r in c.execute("SELECT * FROM cost_sheets"):
+            sheet_rows.setdefault(r["filename"], []).append(dict(r))
         names = sorted({r[0] for r in c.execute("SELECT DISTINCT item FROM cost_sheets") if r[0]})
     diff, missing, ok, n_ignored, n_domestic = [], [], 0, 0, 0
     skip = lambda r: not r["buy_price"] or not r["supplier"] or any(w in r["supplier"] for w in ("켐코스", "이알씨")) \
@@ -6183,7 +6217,15 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         if _item_key(item_base(r["item"])) in ignore:
             n_ignored += 1
             continue
-        hit = cost_lookup(idx, r["item"], r["date"], r["supplier"])
+        hit = None
+        lk = links.get(_line_key(r["date"], r["item"], r["supplier"]))
+        if lk:   # 사람이 이 줄에 붙여 둔 원가계산서
+            rows_l = sheet_rows.get(lk["filename"]) or []
+            hit = next((x for x in rows_l if x["item"] == lk["item"]), None) or next((x for x in rows_l if _item_same(x["item"], r["item"])), None)
+            if hit:
+                hit = {**hit, "exact": True, "manual": True}
+        if not hit:
+            hit = cost_lookup(idx, r["item"], r["date"], r["supplier"])
         if not hit:
             why = cost_miss_reason(idx, r["item"], r["date"], r["supplier"])
             missing.append({"date": r["date"], "company": r["company"], "item": r["item"], "customer": r["customer"],
@@ -6223,6 +6265,31 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         sug = [t.strip() for t in same[0].split(",")] if same else []
         sug += [low[m] for m in difflib.get_close_matches(item_base(g["item"]).lower(), list(low), n=6, cutoff=0.5)]
         g["suggest"] = list(dict.fromkeys(x for x in sug if x))[:6]
+        # 📄 붙일 원가계산서 후보: 같은 품목(연결 포함) 원가계산서, 없으면 매입처 칸 통관일 ±15일의 원가계산서 — 날짜 가까운 순
+        ref = (g["lines"][0]["customs"] if g.get("lines") and g["lines"][0]["customs"] else g["first"])
+        try:
+            rd = datetime.strptime(ref, "%Y-%m-%d")
+        except ValueError:
+            rd = None
+        pool = list(_cost_cands(idx, g["item"]))
+        if not pool and rd:
+            pool = [x for k2 in range(-15, 16) for x in _cc(idx)["bydate"].get((rd + timedelta(days=k2)).strftime("%Y-%m-%d"), [])]
+        def gap(x):
+            try:
+                return abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - rd).days) if rd else 0
+            except (TypeError, ValueError):
+                return 9999
+        seen_s, sheets_out = set(), []
+        for x in sorted(pool, key=gap):
+            key2 = (x["filename"], x["item"])
+            if key2 in seen_s:
+                continue
+            seen_s.add(key2)
+            sheets_out.append({"filename": x["filename"], "item": x["item"], "customs_date": x["customs_date"], "supplier": x["supplier"],
+                               "landed": x["landed"], "gap": gap(x)})
+            if len(sheets_out) >= 8:
+                break
+        g["sheets"] = sheets_out
     grouped = sorted(groups.values(), key=lambda g: -g["amount"])
     cats = {}
     for x in missing:
