@@ -5953,6 +5953,22 @@ def cost_ignore(c) -> dict:
         return {}
 
 
+def cost_skip_sup(c) -> list:
+    """일계장 매입처에 이 말이 있으면 원가 대조 안 함 (국내 매입 등). 처음엔 '내자'."""
+    try:
+        return json.loads(get_setting(c, "cost_skip_sup", '["내자"]') or "[]")
+    except ValueError:
+        return ["내자"]
+
+
+@app.put("/api/costs/skip-sup")
+def costs_skip_sup(body: dict, user: dict = Depends(admin_user)):
+    words = [w.strip() for w in re.split(r"[,\n]", body.get("words") or "") if w.strip()]
+    with db() as c:
+        set_setting(c, "cost_skip_sup", json.dumps(list(dict.fromkeys(words))[:50], ensure_ascii=False))
+    return {"ok": True, "words": words}
+
+
 def _miss_cat(reason: str) -> str:
     if "팀허브에 없음" in reason:
         return "nosheet"      # 그 통관 건 원가계산서가 안 올라옴
@@ -6153,6 +6169,7 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         year = year if year in years else (years[-1] if years else datetime.now().year)
         led = [dict(r) for r in c.execute("SELECT * FROM ledger WHERE year = ? ORDER BY date, src_row", (year,))]
         ignore = cost_ignore(c)
+        skip_sup = cost_skip_sup(c)
         names = sorted({r[0] for r in c.execute("SELECT DISTINCT item FROM cost_sheets") if r[0]})
     diff, missing, ok, n_ignored = [], [], 0, 0
     skip = lambda r: not r["buy_price"] or not r["supplier"] or any(w in r["supplier"] for w in ("켐코스", "이알씨")) \
@@ -6160,8 +6177,8 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
     for r in led:
         if skip(r):
             continue
-        if _item_key(item_base(r["item"])) in ignore:
-            n_ignored += 1
+        if _item_key(item_base(r["item"])) in ignore or any(w and w.lower() in (r["supplier"] or "").lower() for w in skip_sup):
+            n_ignored += 1        # 대조 안 함 품목 / 매입처에 '내자'·'영은' 같은 말 (국내 매입 — 원가계산서 없음)
             continue
         hit = cost_lookup(idx, r["item"], r["date"], r["supplier"])
         if not hit:
@@ -6210,7 +6227,7 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
     return {"year": year, "years": years, "sheets": n_sheets[0], "first": n_sheets[2], "last": n_sheets[1],
             "items": len(idx), "ok": ok, "diff": diff[:500], "missing": missing[:500], "n_diff": len(diff),
             "n_missing": len(missing), "tol": tol, "groups": grouped[:400], "cats": cats, "n_ignored": n_ignored,
-            "ignored": list(ignore.values()), "aliases": cost_alias_list()}
+            "ignored": list(ignore.values()), "aliases": cost_alias_list(), "skip_sup": skip_sup}
 
 
 def cost_alias_list() -> list:

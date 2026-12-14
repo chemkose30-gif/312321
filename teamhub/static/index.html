@@ -3777,6 +3777,7 @@ async function drawCostCheck(year) {
         ① <b>원가계산서가 TeamHub에 없음 ${d.cats.nosheet || 0}줄</b> — 그 통관 건 원가계산서를 📁 원가계산 폴더 올리기로 올리면 풀립니다.
         <br>② <b>품목 이름이 다름 / 이 품목 원가계산서 없음 ${d.cats.name || 0}줄</b> — 🔗 연결에서 원가계산서의 같은 품목을 고르면 앞으로 그 이름으로 찾습니다. 국내 매입·샘플처럼 원가계산서가 없는 품목은 🚫 대조 안 함.
         <br>③ <b>날짜가 멀어 못 붙임 ${d.cats.date || 0}줄</b> — 일계장 매입처 칸의 통관일(예: LYS 260915)이 원가계산서 통관일과 맞는지 확인하세요.
+        <br>🏠 <b>매입처에 이 말이 있으면 대조 안 함</b> (국내 매입 등): <input id="ccSkipSup" value="${esc((d.skip_sup || []).join(', '))}" placeholder="예: 내자, 영은" style="width:260px;display:inline-block;padding:2px 6px"> <button class="btn sm" id="ccSkipSave">저장</button>
         ${d.n_ignored ? `<br>🚫 대조 안 함: ${d.n_ignored}줄 (${d.ignored.slice(0, 8).map(n => `${esc(n)} <a href="#" data-unig="${esc(n)}">되돌리기</a>`).join(', ')}${d.ignored.length > 8 ? ' …' : ''})` : ''}
         ${d.aliases.length ? `<br>🔗 연결해 둔 품목 ${d.aliases.length}개` : ''}</div>
       <div class="qscroll" style="max-height:480px;overflow:auto"><table class="an-table"><thead><tr><th>품목 (일계장)</th><th class="num">줄</th><th class="num">매입 금액</th><th></th><th>이유</th></tr></thead><tbody>
@@ -3792,6 +3793,10 @@ async function drawCostCheck(year) {
   drawSettlements($('#ccSettle'), () => drawCostCheck(year));
   $('#ccMake').onclick = () => openCostMake(() => drawCostCheck(year));
   if ($('#ccMiss')) $('#ccMiss').ontoggle = e => { cc.miss = e.target.open; };
+  if ($('#ccSkipSave')) $('#ccSkipSave').onclick = async () => {
+    const r = await api('/api/costs/skip-sup', {method: 'PUT', body: {words: $('#ccSkipSup').value}});
+    toast(`매입처에 ${r.words.map(w => `'${w}'`).join(', ') || '(없음)'} 이(가) 있는 줄은 원가 대조에서 뺍니다.`); drawCostCheck(year);
+  };
   $$('[data-lines]', box).forEach(a => a.onclick = e => { e.preventDefault();
     const tr = $(`[data-linesrow="${a.dataset.lines}"]`, box); tr.hidden = !tr.hidden;
     a.textContent = (tr.hidden ? '▸' : '▾') + a.textContent.slice(1); });
