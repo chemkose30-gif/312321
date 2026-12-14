@@ -4171,7 +4171,9 @@ async function openCostMake(after, prefill, settleId) {
         for (const fe of d.fees || []) {
           const hit = rows.find(r => norm($('[name=fname]', r).value) === norm(fe.name) && !$('[name=famt]', r).value);
           const tr = hit || ($('#cmFees', bg).insertAdjacentHTML('beforeend', feeRows([fe.name])), $$('#cmFees .row', bg).pop());
-          $('[name=famt]', tr).value = fe.amount || ''; $('[name=ffx]', tr).value = fe.amount_fx || '';
+          // 외화 비용(보험료·운임)인데 원화로만 읽어 둔 것 → 외화 = 원화 ÷ 신고환율 로 되살려 송금환율로 다시 계산
+          const fx = fe.amount_fx || (fe.amount && d.customs_rate && /보험|insur|freight|운임|항공|air\s*f|a\/f|o\/f|ocean/i.test(fe.name) ? Math.round(fe.amount / d.customs_rate * 100) / 100 : 0);
+          $('[name=famt]', tr).value = fe.amount || ''; $('[name=ffx]', tr).value = fx || '';
         }
         // 송금전신료는 은행 비용이라 정산서에 없음 → 비어 있으면 8,000원 (송금수수료와는 다른 항목)
         let feeAdded = false;

@@ -4677,7 +4677,19 @@ def settle_body(r: dict) -> "CostIn":
                                                                                         "stamp_food", "stamp_chem")})
                          for i in r.get("items") or [] if i.get("item") and i.get("qty")],
                   fees=[CostFeeIn(name=f["name"], amount=f.get("amount") or 0, amount_fx=f.get("amount_fx") or 0)
-                        for f in with_remit_fee(r.get("fees") or []) if f.get("name")])
+                        for f in with_remit_fee(fees_fx_guess(r.get("fees") or [], r.get("customs_rate") or 0)) if f.get("name")])
+
+
+FX_FEE_RE = re.compile(r"보험|insur|freight|운임|항공|air\s*f|a/f|o/f|ocean", re.I)   # 외화로 내는 비용 (국내 '운송료'는 아님)
+
+
+def fees_fx_guess(fees: list, rate: float) -> list:
+    """예전에 원화로만 읽어 둔 외화 비용(보험료·운임) → 외화 금액을 되살림 (원화 ÷ 신고환율 — AI 가 그 환율로 바꿨으므로).
+    그러면 원가계산서에서 송금환율로 다시 계산됨."""
+    if not rate:
+        return fees
+    return [{**f, "amount_fx": round((f.get("amount") or 0) / rate, 2)}
+            if not f.get("amount_fx") and f.get("amount") and FX_FEE_RE.search(f.get("name") or "") else f for f in fees]
 
 
 REMIT_FEE = 8000   # 송금전신료 — 은행에서 내는 돈이라 정산서에 없음. 회사 원가계산서는 늘 8,000원을 넣음
