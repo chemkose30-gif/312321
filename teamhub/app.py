@@ -4314,39 +4314,55 @@ def _settle_match(c) -> list:
     auto_files = {s["cost_filename"] for s in rows if s["status"] == "auto" and s["cost_filename"]}
     taken = {s["cost_filename"] for s in rows if s["status"] != "auto" and s["cost_filename"]}   # 이미 다른 정산서와 짝지은 원가계산서
 
-    def find(s, skip=()):
-        if not s["doc_date"]:
-            return None
-        try:
-            sd = datetime.strptime(s["doc_date"], "%Y-%m-%d").toordinal()
-        except ValueError:
-            return None
-        sup = re.sub(r"[^a-z가-힣]", "", (s["supplier"] or "").lower())[:4]
+    def find(s, skip=(), day=None, its=None, sup_name=None, tol=10, need_items=True):
+        """같은 건 원가계산서. day/its/sup_name 을 주면 그것으로 (자동 작성본의 통관일·품목 — 정산서 파일 날짜보다 정확)."""
+        if day is None:
+            if not s["doc_date"]:
+                return None
+            try:
+                day = datetime.strptime(s["doc_date"], "%Y-%m-%d").toordinal()
+            except ValueError:
+                return None
+        its = s["_items"] if its is None else its
+        sup_name = sup_name or s["supplier"]
+        sup = re.sub(r"[^a-z가-힣]", "", (sup_name or "").lower())[:4]
         best = None
-        for od, xs, x in near[bisect.bisect_left(keys, sd - 10):bisect.bisect_right(keys, sd + 10)]:
+        for od, xs, x in near[bisect.bisect_left(keys, day - tol):bisect.bisect_right(keys, day + tol)]:
             if x["filename"] in skip:
                 continue
-            if sup and sup not in xs and not _sup_same(s["supplier"], x["supplier"]):
+            if sup and sup not in xs and not _sup_same(sup_name, x["supplier"]) and not _sup_same(s["supplier"], x["supplier"]):
                 continue
-            if s["_items"]:   # 품목을 알면 품목이 하나라도 맞아야 같은 건
-                hit = sum(1 for a in s["_items"] if any(_item_same(a, b) for b in items.get(x["filename"], [])))
-                if not hit:
-                    continue
-            else:
-                hit = 0
-            score = (hit, -abs(od - sd))
+            hit = sum(1 for a in its if any(_item_same(a, b) for b in items.get(x["filename"], []))) if its else 0
+            if its and need_items and not hit:   # 품목을 알면 품목이 하나라도 맞아야 같은 건
+                continue
+            score = (hit, -abs(od - day))
             if not best or score > best[0]:
-                best = (score, x)
-        return best[1] if best else None
+                best = (score, x, hit)
+        if not best:
+            return None
+        return {**best[1], "_hit": best[2]} if not need_items else best[1]
     out = []
     for s in rows:
         hit = sheets.get(s["cost_filename"]) if s["cost_filename"] else None
         if not hit:
             hit = find(s, taken)
         if s["status"] == "auto":   # 자동 작성 뒤에 회사 원가계산서(원가계산 폴더)가 올라왔는지
-            s["real"] = find(s, auto_files | taken)
+            own = sheets.get(s["cost_filename"]) or {}
+            try:
+                day = datetime.strptime(own.get("customs_date") or "", "%Y-%m-%d").toordinal()
+            except ValueError:
+                day = None
+            kw = dict(day=day, its=items.get(s["cost_filename"]) or s["_items"], sup_name=own.get("supplier")) if day else {}
+            skip = auto_files | taken
+            s["real"] = find(s, skip, **kw) or (find(s, skip, its=kw["its"]) if kw else None)   # 정산서 날짜로도 (품목은 맞아야)
             if s["real"]:
                 taken.add(s["real"]["filename"])
+            else:   # 왜 못 맞췄는지 보이게: 같은 공급사 ±30일의 가장 가까운 회사 원가계산서 (품목은 안 따짐)
+                cand = find(s, skip, tol=30, need_items=False, **kw)
+                if cand:
+                    s["near"] = {"filename": cand["filename"], "customs_date": cand["customs_date"],
+                                 "items": items.get(cand["filename"], [])[:4], "item_hit": cand["_hit"],
+                                 "own_date": own.get("customs_date"), "own_items": (items.get(s["cost_filename"]) or [])[:4]}
         s["cost"] = hit
         out.append(s)
     _settle_pair_bills(out)
@@ -4725,13 +4741,13 @@ def settlements_list(user: dict = Depends(current_user)):
         if settle_drop_bills(c, rows):    # 청구서로 만든 원가계산서를 지웠으면 정산서 쪽 짝을 다시 봄
             rows = _settle_match(c)
             settle_auto_soon()
-        settle_use_real(c, rows)
+        replaced = settle_use_real(c, rows)
         auto_on = settle_auto_on(c)
     todo = [r for r in rows if not r["cost"] and r["status"] not in ("done", "skip", "auto")]
     auto = [r for r in rows if r["status"] == "auto"]
     return {"todo": todo, "auto": auto, "total": len(rows), "matched": sum(1 for r in rows if r["cost"] and r["status"] != "auto"),
             "skipped": sum(1 for r in rows if r["status"] == "skip"), "ai": ai_mail.enabled(), "auto_on": auto_on,
-            "running": SETTLE_LOCK.locked()}
+            "running": SETTLE_LOCK.locked(), "replaced": replaced}
 
 
 @app.post("/api/settlements/{sid}/read")
