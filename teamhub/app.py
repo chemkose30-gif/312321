@@ -4414,13 +4414,16 @@ def _settle_pair_bills(rows: list):
 
 
 def settle_drop_bills(c, rows: list) -> int:
-    """정산서가 온 청구서: 청구서로 자동 작성해 둔 원가계산서는 지우고 청구서는 '필요 없음'으로 (정산서로 다시 만듦)."""
+    """청구서는 원가계산서를 만들지 않음: 청구서로 자동 작성해 둔 원가계산서는 지우고 청구서는 'bill'(보관만)로.
+    같은 건 정산서가 있으면 그 정산서로 다시 만듦."""
     n = 0
     for r in rows:
-        if r.get("bill_of") and r["status"] in ("new", "read", "auto"):
+        if r["kind"] == "bill" and r["status"] in ("new", "read", "auto"):
             if r["status"] == "auto" and r["cost_filename"]:
                 c.execute("DELETE FROM cost_sheets WHERE filename = ?", (r["cost_filename"],))
-            c.execute("UPDATE settlements SET status = 'skip', error = '정산서가 있어 청구서는 안 씀' WHERE id = ?", (r["id"],))
+            c.execute("UPDATE settlements SET status = 'bill', cost_filename = CASE status WHEN 'auto' THEN '' ELSE cost_filename END"
+                      " WHERE id = ?", (r["id"],))
+            r["status"] = "bill"
             n += 1
     return n
 
@@ -4745,11 +4748,11 @@ def settlements_list(user: dict = Depends(current_user)):
             settle_auto_soon()
         replaced = settle_use_real(c, rows)
         auto_on = settle_auto_on(c)
-    todo = [r for r in rows if not r["cost"] and r["status"] not in ("done", "skip", "auto")]
+    todo = [r for r in rows if not r["cost"] and r["status"] not in ("done", "skip", "auto", "bill") and r["kind"] != "bill"]
     auto = [r for r in rows if r["status"] == "auto"]
-    return {"todo": todo, "auto": auto, "total": len(rows), "matched": sum(1 for r in rows if r["cost"] and r["status"] != "auto"),
+    return {"todo": todo, "auto": auto, "total": len(rows), "matched": sum(1 for r in rows if r["cost"] and r["status"] != "auto" and r["kind"] != "bill"),
             "skipped": sum(1 for r in rows if r["status"] == "skip"), "ai": ai_mail.enabled(), "auto_on": auto_on,
-            "running": SETTLE_LOCK.locked(), "replaced": replaced}
+            "running": SETTLE_LOCK.locked(), "replaced": replaced, "bills": sum(1 for r in rows if r["kind"] == "bill")}
 
 
 @app.post("/api/settlements/{sid}/read")

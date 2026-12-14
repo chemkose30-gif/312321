@@ -3819,7 +3819,7 @@ async function drawSettlements(box, refresh) {
   if (!d) return;
   box.innerHTML = `<div class="card" style="padding:10px;background:var(--bg)">
     <div class="row" style="gap:8px"><b>📑 정산서는 있는데 원가계산서가 없는 건 ${d.todo.length}개</b>
-      <span class="muted" style="font-size:12px">올린 정산서 ${d.total}개 · 원가계산서 있음 ${d.matched} · 필요 없음 ${d.skipped}</span><span class="spacer"></span>
+      <span class="muted" style="font-size:12px">올린 정산서 ${d.total - (d.bills || 0)}개 · 원가계산서 있음 ${d.matched} · 필요 없음 ${d.skipped}${d.bills ? ` · 청구서 ${d.bills}개(원가계산서 안 만듦)` : ''}</span><span class="spacer"></span>
       <label class="btn sm" style="margin:0">📑 정산서 올리기<input type="file" id="stUp" accept=".pdf" multiple hidden></label></div>
     <div class="muted" style="font-size:12px;margin:4px 0">'통관 청구서 및 정산서' 폴더의 PDF(파일 이름 예: 260901_Sunlong_정산서.pdf)를 올리면, 같은 공급사·통관일(±10일)의 원가계산서가 없는 건을 찾아 줍니다.
       🤖 만들기를 누르면 AI가 정산서를 읽어 원가계산서 칸을 채웁니다 — 송금일·송금환율만 확인하고 저장하세요.
