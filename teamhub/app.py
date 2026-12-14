@@ -4271,6 +4271,8 @@ def _item_same(a: str, b: str) -> bool:
     """품목 이름이 같은 것인지 (대소문자·띄어쓰기·괄호 무시, 한쪽이 다른 쪽을 품거나 거의 같으면)."""
     import difflib
     ka, kb = _item_key(a), _item_key(b)
+    if ka and ka == kb:
+        return True
     if len(ka) < 3 or len(kb) < 3:
         return False
     if ka == kb or (min(len(ka), len(kb)) >= 5 and (ka in kb or kb in ka)):
