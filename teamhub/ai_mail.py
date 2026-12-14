@@ -146,8 +146,10 @@ COST_SYSTEM = """당신은 향료·화학 원료 수입 회사(이알씨/켐코�
   stamp_food(식품검역 인지대 원), stamp_chem(화학물질 인지대 원).
 - fees: 통관·물류 비용을 **부가세를 뺀 공급가액**으로, 서류에 나온 항목별로. 이름은 가능하면 이 표준 이름을 씀:
   송금수수료, Wharfage, T.H.C, CFS Charge, Container Cleaning, Document Fee, B.A.F, C.A.F, C.R.C, E.B.S, E.R.S, Low Sulfur Surcharge,
-  PSS, Handling Charge, Drayage, 창고료, 운송료, 취급수수료, 통관수수료.
-  - 포워더 인보이스에 항목이 나뉘어 있으면 나눠서 적고(선박 운임 묶음 금액으로 적지 말 것), 같은 비용을 두 번 적지 마세요
+  PSS, Handling Charge, Drayage, Freight Charge, 창고료, 운송료, 취급수수료, 통관수수료.
+  - Freight Charge(해상·항공 운임, O/F, A/F): FOB·EXW 건처럼 운임을 우리가 포워더에게 내면 서류에 나옴 — 있으면 반드시 넣으세요.
+    외화로만 적혀 있으면 그 서류에 적힌 환율로 원화로 바꿔 적습니다.
+  - 포워더 인보이스에 항목이 나뉘어 있으면 나눠서 적고, 같은 비용을 두 번 적지 마세요
     (정산서 합계 = 세금계산서들의 합 — 세금계산서 기준으로 한 번씩만).
   - 관세·부가가치세(수입 부가세)·미수금·입금액은 fees 가 아닙니다.
 - 수입신고필증·수입세금계산서가 있으면: decl_no(수입신고번호), decl_date(신고일 YYYY-MM-DD), customs_office(세관 이름, 예: "부산세관", "인천공항세관"),

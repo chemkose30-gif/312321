@@ -3866,7 +3866,7 @@ async def costs_upload(file: UploadFile = File(...), user: dict = Depends(upload
 import math
 
 COST_FEES = ("송금수수료", "T.H.C", "CFS Charge", "Document Fee", "B.A.F", "C.A.F", "Container Cleaning", "C.R.C", "E.B.S",
-             "E.R.S", "Low Sulfur Surcharge", "PSS", "Wharfage", "Handling Charge", "Drayage", "창고료", "운송료",
+             "E.R.S", "Low Sulfur Surcharge", "PSS", "Wharfage", "Handling Charge", "Drayage", "Freight Charge", "창고료", "운송료",
              "취급수수료", "통관수수료")
 COST_PREFIX = {"이알씨": "ERC", "켐코스": "CKS"}
 
