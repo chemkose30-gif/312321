@@ -6220,11 +6220,10 @@ def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optiona
         if cd:
             near = sorted((abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days), i, x)
                           for i, x in enumerate(cand) if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "") and sup_ok(x))
-            if near and near[0][0] <= (COST_DATE_TOL if (guess or not words) else COST_DATE_TOL_SUP):
-                return {**near[0][2], **tag, "exact": near[0][0] == 0, "gap": near[0][0]}
-            if guess or not words:
-                return None
-            tag = {**tag, "date_guess": True}   # 매입처 칸 날짜와 맞는 통관 건이 없음 → 같은 공급사의 판매일 근처 통관 건 (추정)
+            if near and near[0][0] <= (COST_DATE_TOL_SUP if words else COST_DATE_TOL):
+                return {**near[0][2], **tag, "exact": near[0][0] == 0 and not guess, "gap": near[0][0]}
+            # 매입처 칸 날짜와 맞는 통관 건이 없음 → 판매일 근처 통관 건 (추정). 공급사 이름이 원가계산서와 달라도(guess) 같은 품목이면
+            tag = {**tag, "date_guess": True}
     if not sale_date:
         pool = [x for x in cand if sup_ok(x)]
         return {**pool[-1], **tag, "exact": False} if pool else None
@@ -6299,6 +6298,48 @@ def cost_miss_reason(idx: dict, item: str, sale_date: str, hint: str = "") -> st
     return f"원가계산서 통관일이 판매일과 멀어 못 붙임 (가장 가까운 {last['supplier']} {last['customs_date']})"
 
 
+@app.get("/api/costs/why")
+def costs_why(item: str, date: str = "", supplier: str = "", user: dict = Depends(current_user)):
+    """🔍 일계장 한 줄을 원가계산서에서 어떻게 찾는지 단계별로 (못 찾은 이유 확인용)."""
+    with db() as c:
+        if not can_see_cost(c, user):
+            raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
+        idx = cost_index(c)
+        key = _item_key(item_base(item))
+        allrows = [dict(r) for r in c.execute("SELECT filename, supplier, customs_date, item, landed, uploaded_at FROM cost_sheets")]
+        kept = {(x["filename"], x["item"]) for rows in idx.values() for x in rows}
+        lk = cost_line_links(c).get(_line_key(date, item, supplier))
+    steps = []
+    steps.append(f"① 품목 이름: '{item}' → 찾는 이름 '{item_base(item)}'")
+    same = [x for x in allrows if _item_key(item_base(x["item"])) == key or _item_same(x["item"], item)]
+    if same:
+        same.sort(key=lambda x: x["customs_date"] or "")
+        steps.append(f"   이름이 같은/비슷한 원가계산서 줄 {len(same)}개:")
+        for x in same[-12:]:
+            tag = "" if (x["filename"], x["item"]) in kept else "  ← 같은 건 회사 원가계산서가 있어 이건 안 씀"
+            steps.append(f"   · {x['customs_date']} {x['supplier']} · {x['item']} · {x['landed']:,.0f}원 · {x['filename']}{tag}")
+    else:
+        steps.append("   이름이 같은/비슷한 원가계산서 줄이 하나도 없음 → 🔗 연결로 원가계산서 품목을 지정해야 함")
+    words = [w for w in re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", supplier or "", flags=re.I).split() if len(w) >= 2]
+    aw = _sup_alias_words(words)
+    m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)", supplier or "")
+    steps.append(f"② 일계장 매입처 칸: '{supplier}' → 공급사 {aw or '(없음)'}{' (🏢 연결: ' + ', '.join(words) + ')' if aw != words else ''}"
+                 f" · 통관일 {('20' + m[1] + '-' + m[2] + '-' + m[3]) if m else '(없음 → 판매일 ' + date + ' 전 1년 안에서 찾음)'}")
+    if same and aw:
+        ok_sup = [x for x in same if any(_sup_same(w, x["supplier"] or "") or w[:4].lower() in (x["supplier"] or "").lower() for w in aw)]
+        steps.append(f"   그 중 공급사가 맞는 것 {len(ok_sup)}개" + ("" if ok_sup else
+                     f" → 원가계산서 공급사 이름({', '.join(sorted({x['supplier'] for x in same})[:4])})과 달라서 못 붙임. 같은 회사면 🏢 연결"))
+    if lk:
+        steps.append(f"③ 📄 이 줄에 직접 붙여 둔 원가계산서: {lk['filename']} · {lk['item']}")
+    hit = cost_lookup(idx, item, date, supplier)
+    if hit:
+        steps.append(f"④ 결과: 찾음 — {hit['customs_date']} {hit['supplier']} · {hit['item']} · {hit['landed']:,.0f}원 ({hit['filename']})"
+                     f"{' · 추정' if not hit.get('exact') else ''}")
+    else:
+        steps.append("④ 결과: 못 찾음 — " + cost_miss_reason(idx, item, date, supplier))
+    return {"steps": steps}
+
+
 @app.get("/api/costs/check")
 def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_user)):
     """일계장 매입단가 ↔ 원가계산서 수입단가 대조: 다른 줄 / 원가계산서를 못 찾은 줄."""
@@ -6349,7 +6390,8 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
                          "supplier": r["supplier"], "qty": r["qty"], "buy_price": r["buy_price"], "landed": hit["landed"],
                          "pct": pct, "amount": (r["buy_price"] - hit["landed"]) * (r["qty"] or 0),
                          "sheet": hit["filename"], "customs_date": hit["customs_date"], "exact": hit["exact"],
-                         "cost_supplier": hit["supplier"], "guess": "date" if hit.get("date_guess") else "name" if hit.get("name_guess") else ""})
+                         "cost_supplier": hit["supplier"], "guess": "date" if hit.get("date_guess") else "name" if hit.get("name_guess") else "",
+                         "sup_guess": bool(hit.get("sup_guess"))})
         else:
             ok += 1
     diff.sort(key=lambda x: -abs(x["amount"]))

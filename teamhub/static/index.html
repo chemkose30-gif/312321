@@ -3769,7 +3769,7 @@ async function drawCostCheck(year) {
     <div class="qscroll" style="max-height:520px;overflow:auto"><table class="an-table"><thead><tr><th>날짜</th><th>품목</th><th>매출처</th><th>매입처</th><th class="num">수량</th><th class="num">일계장 매입단가</th><th class="num">원가계산서</th><th class="num">차이</th><th class="num">금액 차이</th><th>원가계산서</th></tr></thead><tbody>
       ${d.diff.map(x => `<tr><td>${esc(x.date.slice(5))}<br><small class="muted">${esc(x.company)}</small></td><td>${esc(x.item)}</td><td>${esc(x.customer)}</td><td>${esc(x.supplier)}</td><td class="num">${kg(x.qty)}</td>
         <td class="num">${won(x.buy_price)}</td><td class="num">${won(x.landed)}</td><td class="num ${Math.abs(x.pct) >= 3 ? 'down' : ''}"><b>${pct(x.pct)}</b></td><td class="num">${won(x.amount)}</td>
-        <td><small>${esc(x.cost_supplier)} ${esc(x.customs_date)} 통관${x.exact ? '' : ' <i class="muted">추정</i>'}${x.guess === 'date' ? ' <i class="down" title="일계장 매입처 칸의 통관일과 맞는 원가계산서가 없어, 같은 공급사의 판매일 근처 통관 건으로 비교">(매입처 날짜와 다름)</i>' : x.guess === 'name' ? ' <i class="down" title="품목 이름이 원가계산서와 달라, 같은 공급사의 판매일 근처 원가계산서에서 이름이 비슷한 품목으로 비교">(이름 비슷)</i>' : ''}<br><span class="muted">${esc(x.sheet)}</span></small></td></tr>`).join('')
+        <td><small>${esc(x.cost_supplier)} ${esc(x.customs_date)} 통관${x.exact ? '' : ' <i class="muted">추정</i>'}${x.guess === 'date' ? ' <i class="down" title="일계장 매입처 칸의 통관일과 맞는 원가계산서가 없어, 같은 공급사의 판매일 근처 통관 건으로 비교">(매입처 날짜와 다름)</i>' : x.guess === 'name' ? ' <i class="down" title="품목 이름이 원가계산서와 달라, 같은 공급사의 판매일 근처 원가계산서에서 이름이 비슷한 품목으로 비교">(이름 비슷)</i>' : ''}${x.sup_guess ? ' <i class="down" title="일계장 매입처의 공급사 이름이 이 원가계산서 공급사와 다름 — 같은 회사(예: ZJC = Zhejiang …)면 맞는 비교, 다른 회사면 이 비교는 틀린 것">(공급사 이름 다름)</i>' : ''}<br><span class="muted">${esc(x.sheet)}</span></small></td></tr>`).join('')
         || `<tr><td colspan="10" class="empty">${d.sheets ? '원가계산서와 다른 매입단가가 없습니다. 👍' : '아직 올린 원가계산서가 없습니다. 🧮 원가계산서 올리기로 원가계산 폴더의 파일을 한꺼번에(Ctrl+A) 올려 주세요.'}</td></tr>`}
     </tbody></table></div>
     ${d.n_missing || d.n_ignored || d.n_domestic ? `<details style="margin-top:10px" ${cc.miss ? 'open' : ''} id="ccMiss"><summary style="cursor:pointer;font-size:13px">원가계산서를 못 찾은 줄 ${d.n_missing}개 → <b>품목 ${d.groups.length}개</b>로 묶음 <small class="muted">(매입 금액 큰 순)</small></summary>
@@ -3788,7 +3788,7 @@ async function drawCostCheck(year) {
           <button class="btn sm" data-ig="${i}" title="국내 매입·샘플 등 원가계산서가 없는 품목 — 원가 대조에서 뺌">🚫 대조 안 함</button></td>
         <td><small class="${g.cat === 'nosheet' ? '' : 'muted'}">${['nosheet', 'name', 'date'].indexOf(g.cat) + 1 ? '①②③'[['nosheet', 'name', 'date'].indexOf(g.cat)] : ''} ${esc(g.reason)}</small></td></tr>
         <tr data-linesrow="${i}" hidden><td colspan="5" style="background:var(--bg)"><table class="an-table" style="font-size:12px"><thead><tr><th>출고일</th><th>회사</th><th>매출처</th><th>매입처 (일계장)</th><th>통관일 (매입처 칸)</th><th class="num">수량</th><th class="num">매입단가</th><th>못 찾은 이유</th></tr></thead><tbody>
-          ${(g.lines || []).map(l => `<tr><td>${esc(l.date)}</td><td>${esc(l.company)}</td><td>${esc(l.customer)}</td><td>${esc(l.supplier)}</td><td>${l.customs ? esc(l.customs) : '<span class="down">없음</span>'}</td><td class="num">${kg(l.qty)}</td><td class="num">${won(l.buy_price)}</td><td><small class="muted">${esc(l.reason)}</small></td></tr>`).join('')}
+          ${(g.lines || []).map(l => `<tr><td>${esc(l.date)}</td><td>${esc(l.company)}</td><td>${esc(l.customer)}</td><td>${esc(l.supplier)}</td><td>${l.customs ? esc(l.customs) : '<span class="down">없음</span>'}</td><td class="num">${kg(l.qty)}</td><td class="num">${won(l.buy_price)}</td><td><small class="muted">${esc(l.reason)}</small> <a href="#" data-why="${esc(JSON.stringify({item: g.item, date: l.date, supplier: l.supplier}))}" style="font-size:12px">🔍 자세히</a></td></tr>`).join('')}
           ${g.n > (g.lines || []).length ? `<tr><td colspan="8" class="muted">… 외 ${g.n - g.lines.length}건</td></tr>` : ''}</tbody></table></td></tr>`).join('')}
       </tbody></table></div></details>` : ''}`;
   $('#ccTol').onchange = e => { cc.tol = +e.target.value; drawCostCheck(year); };
@@ -3802,6 +3802,11 @@ async function drawCostCheck(year) {
   $$('[data-lines]', box).forEach(a => a.onclick = e => { e.preventDefault();
     const tr = $(`[data-linesrow="${a.dataset.lines}"]`, box); tr.hidden = !tr.hidden;
     a.textContent = (tr.hidden ? '▸' : '▾') + a.textContent.slice(1); });
+  $$('[data-why]', box).forEach(a => a.onclick = async e => { e.preventDefault();
+    const q = JSON.parse(a.dataset.why);
+    const r = await api(`/api/costs/why?item=${encodeURIComponent(q.item)}&date=${q.date}&supplier=${encodeURIComponent(q.supplier || '')}`).catch(err => ({steps: [err.message]}));
+    openModal(`<h2>🔍 원가계산서 찾는 과정</h2><pre style="white-space:pre-wrap;font-size:12px;line-height:1.6">${esc(r.steps.join('\n'))}</pre><div class="actions"><button class="btn" data-close>닫기</button></div>`);
+  });
   $$('[data-supal]', box).forEach(b => b.onclick = async () => {
     const [w, sup] = d.groups[+b.dataset.supal].sup_pair;
     if (!confirm(`일계장 매입처 '${w}' 와(과) 원가계산서 공급사 '${sup}' 이(가) 같은 회사인가요?\n앞으로 '${w}' 는 '${sup}' 원가계산서에서 찾습니다.`)) return;
