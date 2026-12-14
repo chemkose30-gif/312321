@@ -4306,6 +4306,52 @@ def settle_auto_on(c) -> bool:
     return get_setting(c, "settle_auto", "1") == "1"
 
 
+def _ai_file_block(name: str, data: bytes):
+    import base64
+    low = name.lower()
+    if low.endswith(".pdf"):
+        return {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": base64.b64encode(data).decode()}}
+    if low.endswith((".jpg", ".jpeg", ".png")):
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/png" if low.endswith(".png") else "image/jpeg",
+                                           "data": base64.b64encode(data).decode()}}
+    return None
+
+
+def settle_invoice_files(supplier: str, doc_date: str) -> list:
+    """정산서와 같은 공급사·날짜(±20일)의 통관서류 건 폴더에 있는 공급사 인보이스 — 운임(Freight)이 인보이스에만 있는 경우가 있어 같이 읽음."""
+    if not supplier or not doc_date:
+        return []
+    try:
+        sd = datetime.strptime(doc_date, "%Y-%m-%d")
+    except ValueError:
+        return []
+    best = None
+    with db() as c:
+        cases = case_folders(c)
+    for cs in cases:
+        if not (_sup_same(supplier, cs["supplier"]) or _sup_same(supplier, cs["folder"])):
+            continue
+        try:
+            gap = abs((datetime.strptime(cs["date"], "%Y-%m-%d") - sd).days)
+        except ValueError:
+            continue
+        if gap > 20:
+            continue
+        inv = [x for x in cs["files"] if re.search(r"invoice|인보이스|(?<![a-z])c\.?i(?![a-z])", x["name"].lower())
+               and not re.search(r"proforma|p\.?i(?![a-z])|견적", x["name"].lower())]
+        if inv and (not best or gap < best[0]):
+            best = (gap, inv)
+    if not best:
+        return []
+    out, size = [], 0
+    for n, b in _imp_doc_files([x["id"] for x in best[1][:3]], tag=False):
+        if size + len(b) > 12 * 1024 * 1024:
+            break
+        size += len(b)
+        out.append((n, b))
+    return out
+
+
 def _settle_extract(sid: int) -> dict:
     """정산서 PDF → AI 결과 (저장해 둔 게 있으면 그것)."""
     import base64
@@ -4316,8 +4362,13 @@ def _settle_extract(sid: int) -> dict:
     f = SETTLE_DIR / f"{sid}.pdf"
     if not f.exists():
         raise RuntimeError("PDF 파일이 서버에 없습니다.")
-    r = ai_mail.extract_costs([{"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
-                                                              "data": base64.b64encode(f.read_bytes()).decode()}}])
+    blocks = [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                              "data": base64.b64encode(f.read_bytes()).decode()}}]
+    inv = settle_invoice_files(s["supplier"], s["doc_date"])
+    blocks += [_ai_file_block(n, b) for n, b in inv]
+    r = ai_mail.extract_costs([b for b in blocks if b])
+    if inv:
+        r["notes"] = (r.get("notes") or "") + f" (같이 읽은 인보이스: {', '.join(n for n, _ in inv)})"
     if not r.get("supplier") and s["supplier"]:
         r["supplier"] = s["supplier"]
     with db() as c:
@@ -4577,17 +4628,47 @@ async def settlements_read(sid: int, user: dict = Depends(current_user)):
         raise HTTPException(404, "PDF 파일이 서버에 없습니다. 다시 올려 주세요.")
     blocks = [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
                                              "data": base64.b64encode(f.read_bytes()).decode()}}]
+    inv = await asyncio.to_thread(settle_invoice_files, s["supplier"], s["doc_date"])   # 운임이 인보이스에만 있을 때
+    blocks += [b for b in (_ai_file_block(n, d) for n, d in inv) if b]
     try:
         r = await asyncio.to_thread(ai_mail.extract_costs, blocks)
     except Exception as e:
         with db() as c:
             c.execute("UPDATE settlements SET error = ? WHERE id = ?", (str(e)[:300], sid))
         raise HTTPException(400, f"정산서를 읽지 못했습니다: {e}")
+    if inv:
+        r["notes"] = (r.get("notes") or "") + f" (같이 읽은 인보이스: {', '.join(n for n, _ in inv)})"
     if not r.get("supplier") and s["supplier"]:
         r["supplier"] = s["supplier"]
     with db() as c:
         c.execute("UPDATE settlements SET extract = ?, error = '', status = CASE status WHEN 'new' THEN 'read' ELSE status END"
                   " WHERE id = ?", (json.dumps(r, ensure_ascii=False), sid))
+    return {**r, "settle_id": sid}
+
+
+@app.post("/api/settlements/{sid}/reread")
+async def settlements_reread(sid: int, user: dict = Depends(current_user)):
+    """🔄 정산서(+같은 건 인보이스)를 AI 로 다시 읽음 — 자동 작성된(확인 전) 원가계산서면 다시 계산해 저장."""
+    with db() as c:
+        if not can_see_cost(c, user):
+            raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
+        s = c.execute("SELECT status FROM settlements WHERE id = ?", (sid,)).fetchone()
+        if not s:
+            raise HTTPException(404, "정산서가 없습니다.")
+        c.execute("UPDATE settlements SET extract = '' WHERE id = ?", (sid,))
+    if not ai_mail.enabled():
+        raise HTTPException(400, "AI 키가 없어 PDF를 읽을 수 없습니다.")
+    try:
+        def run():
+            with AI_LOCK:
+                return _settle_extract(sid)
+        r = await asyncio.to_thread(run)
+    except Exception as e:
+        raise HTTPException(400, f"정산서를 읽지 못했습니다: {e}")
+    if s["status"] == "auto":
+        body = settle_body(r)
+        with db() as c:
+            cost_save(c, body, cost_compute(body), sid, status="auto")
     return {**r, "settle_id": sid}
 
 

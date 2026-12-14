@@ -3823,7 +3823,7 @@ async function drawSettlements(box, refresh) {
     ${d.auto.length ? `<div style="margin:6px 0"><b style="color:#b45309">🤖 자동으로 만든 원가계산서 ${d.auto.length}개 — 송금일·송금환율 확인 필요</b>
       <div class="qscroll" style="max-height:260px;overflow:auto"><table class="an-table"><thead><tr><th>날짜</th><th>공급사</th><th>원가계산서</th><th></th></tr></thead><tbody>
       ${d.auto.map(x => `<tr><td>${esc(x.doc_date)}</td><td>${esc(x.supplier)}</td><td><small>${esc(x.cost_filename)}</small><br><a href="#" data-pdf="${x.id}" style="font-size:12px">정산서 보기</a></td>
-        <td style="white-space:nowrap"><button class="btn sm primary" data-mk="${x.id}">확인·수정</button></td></tr>`).join('')}
+        <td style="white-space:nowrap"><button class="btn sm primary" data-mk="${x.id}">확인·수정</button> <button class="btn sm" data-rr="${x.id}" title="정산서와 같은 건 인보이스를 AI로 다시 읽어 운임 등 빠진 비용을 채움">🔄 다시 읽기</button></td></tr>`).join('')}
       </tbody></table></div></div>` : ''}
     ${d.todo.length ? `<div class="qscroll" style="max-height:300px;overflow:auto"><table class="an-table"><thead><tr><th>날짜</th><th>공급사</th><th>정산서 파일</th><th></th></tr></thead><tbody>
       ${d.todo.map(x => `<tr><td>${esc(x.doc_date)}</td><td>${esc(x.supplier)}</td><td><a href="#" data-pdf="${x.id}">${esc(x.filename)}</a>${x.error ? `<br><small class="down">${esc(x.error)}</small>` : x.has_extract ? ' <small class="muted">· 읽음</small>' : ''}</td>
@@ -3837,6 +3837,12 @@ async function drawSettlements(box, refresh) {
   if ($('#stAuto', box)) $('#stAuto', box).onchange = async e => { await api('/api/settlements/auto', {method: 'POST', body: {on: e.target.checked}}); toast(e.target.checked ? '자동 작성을 켰습니다.' : '자동 작성을 껐습니다.'); };
   if ($('#stRun', box)) $('#stRun', box).onclick = async () => { await api('/api/settlements/auto', {method: 'POST', body: {run: true}}); toast('원가계산서가 없는 정산서를 읽는 중입니다. 다 되면 알림이 옵니다.'); setTimeout(refresh, 4000); };
   $$('[data-skip]', box).forEach(b => b.onclick = async () => { await api(`/api/settlements/${b.dataset.skip}/skip`, {method: 'POST', body: {skip: true}}); refresh(); });
+  $$('[data-rr]', box).forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = '🤖 다시 읽는 중… (1분쯤)';
+    try { const r = await api(`/api/settlements/${b.dataset.rr}/reread`, {method: 'POST'}); openCostMake(refresh, r, +b.dataset.rr); }
+    catch (err) { alert(err.message); }
+    b.disabled = false; b.textContent = '🔄 다시 읽기';
+  });
   $$('[data-mk]', box).forEach(b => b.onclick = async () => {
     b.disabled = true; b.textContent = '🤖 읽는 중… (1분쯤)';
     try { const r = await api(`/api/settlements/${b.dataset.mk}/read`, {method: 'POST'}); openCostMake(refresh, r, +b.dataset.mk); }
