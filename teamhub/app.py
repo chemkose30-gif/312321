@@ -5799,11 +5799,39 @@ def costs_defaults(company: str = "이알씨", user: dict = Depends(current_user
     return {"fees": names, "shipments": ships, "template": tpl.exists()}
 
 
+def cost_made_here(filename: str) -> bool:
+    """TeamHub 에서 만든 원가계산서(자동 작성·저장) — 이름이 '원가계산_공급사-Sea-…'. 회사가 만든 건 '원가계산서(공급사-Sea)-…'."""
+    return (filename or "").replace("\\", "/").split("/")[-1].startswith("원가계산_")
+
+
+def cost_rows_preferred(rows: list) -> list:
+    """같은 건(같은 공급사·통관일 ±10일·같은 품목)에 원가계산 폴더에서 올린 회사 원가계산서가 있으면
+    TeamHub 에서 만든 줄은 빼고 회사 것을 씀."""
+    import bisect
+    def od(x):
+        try:
+            return datetime.strptime(x["customs_date"], "%Y-%m-%d").toordinal()
+        except (TypeError, ValueError):
+            return None
+    up = sorted(((od(x), x) for x in rows if not cost_made_here(x["filename"]) and od(x) is not None), key=lambda t: t[0])
+    keys = [t[0] for t in up]
+    out = []
+    for x in rows:
+        if cost_made_here(x["filename"]):
+            d = od(x)
+            if d is not None and any(_sup_same(x["supplier"], y["supplier"]) and _item_same(x["item"], y["item"])
+                                     for _, y in up[bisect.bisect_left(keys, d - 10):bisect.bisect_right(keys, d + 10)]):
+                continue
+        out.append(x)
+    return out
+
+
 def cost_index(c) -> dict:
-    """품목 → [원가계산서 줄] (통관일 순)."""
+    """품목 → [원가계산서 줄] (통관일 순). 회사 원가계산서가 있는 건은 TeamHub 에서 만든 줄을 뺌."""
     idx = {}
-    for r in c.execute("SELECT * FROM cost_sheets ORDER BY customs_date, id"):
-        idx.setdefault(_item_key(item_base(r["item"])), []).append(dict(r))
+    rows = [dict(r) for r in c.execute("SELECT * FROM cost_sheets ORDER BY customs_date, id")]
+    for r in cost_rows_preferred(rows):
+        idx.setdefault(_item_key(item_base(r["item"])), []).append(r)
     return idx
 
 
