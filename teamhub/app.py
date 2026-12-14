@@ -3815,6 +3815,16 @@ def parse_cost_sheet(filename: str, data: bytes) -> dict:
     return out
 
 
+@app.middleware("http")
+async def _slow_log(request, call_next):
+    t0 = time.time()
+    resp = await call_next(request)
+    dt = time.time() - t0
+    if dt > 1.0:
+        print(f"[slow] {dt:.1f}s {request.method} {request.url.path}", flush=True)
+    return resp
+
+
 @app.post("/api/costs/upload")
 async def costs_upload(file: UploadFile = File(...), user: dict = Depends(upload_user), x_file_name: str = Header(default="")):
     data = await file.read()
@@ -4241,24 +4251,34 @@ async def settlements_upload(file: UploadFile = File(...), user: dict = Depends(
 def _settle_match(c) -> list:
     """정산서마다 같은 공급사·통관일(±10일) 원가계산서가 있는지."""
     sheets = {}
+    near = []          # (통관일 ordinal, 공급사 글자, 원가계산서) — 날짜는 한 번만 읽어 둠 (정산서 × 원가계산서 수천 번 읽으면 몇 초)
     for r in c.execute("SELECT filename, supplier, customs_date FROM cost_sheets GROUP BY filename"):
-        sheets[r["filename"]] = dict(r)
+        x = dict(r)
+        sheets[x["filename"]] = x
+        try:
+            od = datetime.strptime(x["customs_date"], "%Y-%m-%d").toordinal()
+        except (TypeError, ValueError):
+            continue
+        near.append((od, re.sub(r"[^a-z가-힣]", "", (x["supplier"] or "").lower()), x))
+    near.sort(key=lambda t: t[0])
+    import bisect
+    keys = [t[0] for t in near]
     out = []
     for s in c.execute("SELECT id, filename, doc_date, supplier, status, cost_filename, error, extract != '' AS has_extract"
                        " FROM settlements ORDER BY doc_date DESC, id DESC"):
         s = dict(s)
         hit = sheets.get(s["cost_filename"]) if s["cost_filename"] else None
         if not hit and s["doc_date"]:
-            sd = datetime.strptime(s["doc_date"], "%Y-%m-%d")
+            try:
+                sd = datetime.strptime(s["doc_date"], "%Y-%m-%d").toordinal()
+            except ValueError:
+                sd = None
             sup = re.sub(r"[^a-z가-힣]", "", (s["supplier"] or "").lower())[:4]
-            for x in sheets.values():
-                try:
-                    cd = datetime.strptime(x["customs_date"], "%Y-%m-%d")
-                except (TypeError, ValueError):
-                    continue
-                if abs((cd - sd).days) <= 10 and (not sup or sup in re.sub(r"[^a-z가-힣]", "", (x["supplier"] or "").lower())):
-                    hit = x
-                    break
+            if sd is not None:
+                for od, xs, x in near[bisect.bisect_left(keys, sd - 10):bisect.bisect_right(keys, sd + 10)]:
+                    if not sup or sup in xs:
+                        hit = x
+                        break
         s["cost"] = hit
         out.append(s)
     return out
@@ -4312,8 +4332,20 @@ def remit_parse(folder: str) -> list:
     return out
 
 
+_REMIT_CACHE = {"key": None, "val": []}
+
+
 def remit_folders(c) -> list:
-    """올라온 통관서류 위치(공급사/건 폴더/파일)에서 송금 정보가 적힌 건 폴더들."""
+    """올라온 통관서류 위치(공급사/건 폴더/파일)에서 송금 정보가 적힌 건 폴더들. 통관서류가 바뀔 때만 다시 계산 (몇천 개라 매번 읽으면 느림)."""
+    key = tuple(c.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM imp_docs").fetchone())
+    if _REMIT_CACHE["key"] == key:
+        return _REMIT_CACHE["val"]
+    out = _remit_folders(c)
+    _REMIT_CACHE.update(key=key, val=out)
+    return out
+
+
+def _remit_folders(c) -> list:
     seen, out = set(), []
     for (fn,) in c.execute("SELECT filename FROM imp_docs"):
         parts = str(fn).replace("\\", "/").split("/")
