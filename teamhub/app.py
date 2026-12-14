@@ -45,6 +45,7 @@ async def lifespan(_app):
     threading.Thread(target=imp_auto_loop, daemon=True).start()
     threading.Thread(target=settle_auto_refee, daemon=True).start()
     threading.Thread(target=settle_kind_fill, daemon=True).start()
+    threading.Thread(target=cost_supplier_fix, daemon=True).start()
     try:
         with db() as c:
             merge_auto_bl_shipments(c)       # 예전에 따로 생긴 B/L 자동 등록 건 정리
@@ -3756,6 +3757,21 @@ def _xls_rows(filename: str, data: bytes) -> list:
     return read_xlsx_values(data, next((n for n in names if "원가" in n), names[0]))
 
 
+_COST_FN_SUP = [re.compile(r"\(\s*([^()]+?)\s*-\s*(?:sea|air|fedex|fed ex|dhl|ups|courier|ems|tnt|truck|rail|특송|항공|해상)[^()]*\)", re.I),
+                re.compile(r"^원가계산_(.+?)-(?:Sea|Air|Courier)-", re.I)]
+
+
+def cost_file_supplier(filename: str) -> str:
+    """원가계산서 파일 이름의 공급사: '원가계산서(Kunshan Sainty-Sea)-2025.10.23 …' → 'Kunshan Sainty'.
+    본문의 '귀사에 납품한 ○○社' 는 옛 원가계산서를 복사해 만들면서 안 고친 경우가 있어 파일 이름을 먼저 씀."""
+    base = (filename or "").replace("\\", "/").split("/")[-1]
+    for rx in _COST_FN_SUP:
+        m = rx.search(base)
+        if m and m[1].strip():
+            return m[1].strip()
+    return ""
+
+
 def parse_cost_sheet(filename: str, data: bytes) -> dict:
     """원가계산서: 회사(맨 위), 공급사('귀사에 납품한 ○○社'), 송금일·환율, 통관일, 품목별 수량·단가·수입단가(단가+통관금액 원/kg)."""
     rows = [[str(v or "").strip() for v in r] for r in _xls_rows(filename, data)]
@@ -3847,6 +3863,7 @@ async def costs_upload(file: UploadFile = File(...), user: dict = Depends(upload
     items = [i for i in cs["items"] if i["landed"]]
     if not items:
         bad(f"{filename}: 원가계산서 표(품목·수량·수입단가)를 찾지 못했습니다.")
+    cs["supplier"] = cost_file_supplier(filename) or cs["supplier"]   # 파일 이름의 공급사가 먼저
     if cs["company"] and data[:4] == b"\xd0\xcf\x11\xe0":    # 회사별 원가계산서 양식(틀)으로 보관 — 가장 최근 통관 건
         LEDGER_TPL_DIR.mkdir(parents=True, exist_ok=True)
         tp, meta_p = LEDGER_TPL_DIR / f"cost_{cs['company']}.xls", LEDGER_TPL_DIR / f"cost_{cs['company']}.date"
@@ -4738,6 +4755,23 @@ def settle_auto_run():
                                        " — 송금환율 확인 필요 (이익분석 → 원가계산서)")
     finally:
         SETTLE_LOCK.release()
+
+
+def cost_supplier_fix():
+    try:
+        with db() as c:
+            if get_setting(c, "cost_sup_fix_v", "") == "1":
+                return
+            n = 0
+            for fn, sup in c.execute("SELECT DISTINCT filename, supplier FROM cost_sheets").fetchall():
+                fs = cost_file_supplier(fn)
+                if fs and fs != sup:
+                    c.execute("UPDATE cost_sheets SET supplier = ? WHERE filename = ?", (fs, fn))
+                    n += 1
+            set_setting(c, "cost_sup_fix_v", "1")
+        print(f"[cost] 원가계산서 공급사를 파일 이름으로 바로잡음: {n}개", flush=True)
+    except Exception as e:
+        print(f"[cost] 공급사 바로잡기 실패: {e}", flush=True)
 
 
 def settle_kind_fill():
