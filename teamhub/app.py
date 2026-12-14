@@ -6171,14 +6171,17 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         ignore = cost_ignore(c)
         skip_sup = cost_skip_sup(c)
         names = sorted({r[0] for r in c.execute("SELECT DISTINCT item FROM cost_sheets") if r[0]})
-    diff, missing, ok, n_ignored = [], [], 0, 0
+    diff, missing, ok, n_ignored, n_domestic = [], [], 0, 0, 0
     skip = lambda r: not r["buy_price"] or not r["supplier"] or any(w in r["supplier"] for w in ("켐코스", "이알씨")) \
         and not re.search(r"\d{6}", r["supplier"])
     for r in led:
         if skip(r):
             continue
-        if _item_key(item_base(r["item"])) in ignore or any(w and w.lower() in (r["supplier"] or "").lower() for w in skip_sup):
-            n_ignored += 1        # 대조 안 함 품목 / 매입처에 '내자'·'영은' 같은 말 (국내 매입 — 원가계산서 없음)
+        if any(w and w.lower() in (r["supplier"] or "").lower() for w in skip_sup):
+            n_domestic += 1       # 매입처에 '내자' 같은 말 — 국내 매입은 원가계산서가 아니라 매입 거래명세서
+            continue
+        if _item_key(item_base(r["item"])) in ignore:
+            n_ignored += 1
             continue
         hit = cost_lookup(idx, r["item"], r["date"], r["supplier"])
         if not hit:
@@ -6227,7 +6230,7 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
     return {"year": year, "years": years, "sheets": n_sheets[0], "first": n_sheets[2], "last": n_sheets[1],
             "items": len(idx), "ok": ok, "diff": diff[:500], "missing": missing[:500], "n_diff": len(diff),
             "n_missing": len(missing), "tol": tol, "groups": grouped[:400], "cats": cats, "n_ignored": n_ignored,
-            "ignored": list(ignore.values()), "aliases": cost_alias_list(), "skip_sup": skip_sup}
+            "ignored": list(ignore.values()), "aliases": cost_alias_list(), "skip_sup": skip_sup, "n_domestic": n_domestic}
 
 
 def cost_alias_list() -> list:
