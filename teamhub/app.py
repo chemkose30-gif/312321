@@ -3867,7 +3867,7 @@ async def costs_upload(file: UploadFile = File(...), user: dict = Depends(upload
 # ---- ✏ 원가계산서 만들기: 송금(외화 단가 × 송금환율) + 통관(관세·통관수수료·인지대) → 품목별 수입단가(원/kg)
 import math
 
-COST_FEES = ("송금수수료", "T.H.C", "CFS Charge", "Document Fee", "B.A.F", "C.A.F", "Container Cleaning", "C.R.C", "E.B.S",
+COST_FEES = ("송금전신료", "T.H.C", "CFS Charge", "Document Fee", "B.A.F", "C.A.F", "Container Cleaning", "C.R.C", "E.B.S",
              "E.R.S", "Low Sulfur Surcharge", "PSS", "Wharfage", "Handling Charge", "Drayage", "Freight Charge", "창고료", "운송료",
              "취급수수료", "통관수수료")
 COST_PREFIX = {"이알씨": "ERC", "켐코스": "CKS"}
@@ -3885,6 +3885,7 @@ class CostItemIn(BaseModel):
 class CostFeeIn(BaseModel):
     name: str
     amount: float = 0
+    amount_fx: float = 0     # 외화로 낸 비용(보험료·항공운임 등) — 있으면 원화 = 외화 × 송금환율
 
 
 class CostIn(BaseModel):
@@ -3913,6 +3914,9 @@ def cost_compute(b: CostIn) -> dict:
     if not b.remit_rate:
         raise HTTPException(400, "송금 환율을 입력하세요.")
     up = lambda v: math.ceil(round(v, 6))
+    # 외화 비용(보험료·항공운임 등)은 송금환율로 원화 — 원가가 회사 원가계산서와 맞게
+    b = b.model_copy(update={"fees": [f.model_copy(update={"amount": up(f.amount_fx * b.remit_rate)}) if f.amount_fx else f
+                                      for f in b.fees]})
     fee_total = sum(f.amount for f in b.fees)
     tq = sum(i.qty for i in items)
     rows = []
@@ -3926,7 +3930,7 @@ def cost_compute(b: CostIn) -> dict:
                      "landed": krw + per, "supply": round(i.qty * (krw + per))})
     total = sum(r["supply"] for r in rows)
     d = b.customs_date.replace("-", "")
-    return {"rows": rows, "fees": [{"name": ai_mail.fee_name(f.name), "amount": f.amount} for f in b.fees if f.amount],
+    return {"rows": rows, "fees": [{"name": ai_mail.fee_name(f.name), "amount": f.amount, "amount_fx": f.amount_fx} for f in b.fees if f.amount],
             "fee_total": fee_total, "qty": tq, "amount_fx": sum(r["amount_fx"] for r in rows),
             "amount_krw": sum(r["amount_krw"] for r in rows), "duty": sum(r["duty"] for r in rows),
             "total": total, "total_vat": round(total * 1.1),
@@ -4672,7 +4676,8 @@ def settle_body(r: dict) -> "CostIn":
                   items=[CostItemIn(**{k: i.get(k) or (0 if k != "item" else "") for k in ("item", "qty", "unit_fx", "duty",
                                                                                         "stamp_food", "stamp_chem")})
                          for i in r.get("items") or [] if i.get("item") and i.get("qty")],
-                  fees=[CostFeeIn(name=f["name"], amount=f.get("amount") or 0) for f in with_remit_fee(r.get("fees") or []) if f.get("name")])
+                  fees=[CostFeeIn(name=f["name"], amount=f.get("amount") or 0, amount_fx=f.get("amount_fx") or 0)
+                        for f in with_remit_fee(r.get("fees") or []) if f.get("name")])
 
 
 REMIT_FEE = 8000   # 송금전신료 — 은행에서 내는 돈이라 정산서에 없음. 회사 원가계산서는 늘 8,000원을 넣음

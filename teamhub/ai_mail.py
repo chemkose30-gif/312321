@@ -146,12 +146,13 @@ COST_SYSTEM = """당신은 향료·화학 원료 수입 회사(이알씨/켐코�
 - items: 품목마다 — item(제품명 원문), qty(순중량 kg 합계, 같은 품목은 합침), unit_fx(외화 단가/kg), duty(그 품목 관세 원, 부가세 아님),
   stamp_food(식품검역 인지대 원), stamp_chem(화학물질 인지대 원).
 - fees: 통관·물류 비용을 **부가세를 뺀 공급가액**으로, 서류에 나온 항목별로. 이름은 가능하면 이 표준 이름을 씀:
-  송금수수료, Wharfage, T.H.C, CFS Charge, Container Cleaning, Document Fee, B.A.F, C.A.F, C.R.C, E.B.S, E.R.S, Low Sulfur Surcharge,
+  송금전신료, Wharfage, T.H.C, CFS Charge, Container Cleaning, Document Fee, B.A.F, C.A.F, C.R.C, E.B.S, E.R.S, Low Sulfur Surcharge,
   PSS, Handling Charge, Drayage, Freight Charge, 창고료, 운송료, 취급수수료, 통관수수료.
   - Freight Charge(해상·항공 운임, O/F, A/F): FOB·EXW 건처럼 운임을 우리가 포워더에게 내면 서류에 나옴 — 있으면 반드시 넣으세요.
-    외화로만 적혀 있으면 그 서류에 적힌 환율로 원화로 바꿔 적습니다.
-    공급사 인보이스가 같이 있고 상품 금액과 따로 Freight(운임)가 적혀 있으면, 그 운임(외화 × 송금 환율, 없으면 신고필증 환율)을
-    Freight Charge 로 넣습니다. 정산서와 인보이스에 같은 운임이 둘 다 있으면 한 번만 넣으세요.
+    공급사 인보이스가 같이 있고 상품 금액과 따로 Freight(운임)·Insurance(보험료)가 적혀 있으면 그것도 넣습니다.
+    정산서와 인보이스에 같은 운임이 둘 다 있으면 한 번만 넣으세요.
+  - 외화로 낸 비용(보험료 Insurance, 항공운임 Air Freight, 해상운임 등 USD·EUR 로 적힌 것): amount_fx 에 외화 금액(결제 통화 그대로),
+    amount 에는 0 — 원화는 원가계산서에서 송금환율로 계산합니다. 원화로 낸 비용은 amount 에 원화, amount_fx 는 0.
     unit_fx 는 운임을 뺀 상품 단가입니다.
   - 포워더 인보이스에 항목이 나뉘어 있으면 나눠서 적고, 같은 비용을 두 번 적지 마세요
     (정산서 합계 = 세금계산서들의 합 — 세금계산서 기준으로 한 번씩만).
@@ -171,8 +172,9 @@ COST_SCHEMA = {
             "item": {"type": "string"}, "qty": {"type": "number"}, "unit_fx": {"type": "number"}, "duty": {"type": "number"},
             "stamp_food": {"type": "number"}, "stamp_chem": {"type": "number"}},
             "required": ["item", "qty", "unit_fx", "duty", "stamp_food", "stamp_chem"], "additionalProperties": False}},
-        "fees": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "amount": {"type": "number"}},
-                                            "required": ["name", "amount"], "additionalProperties": False}},
+        "fees": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "amount": {"type": "number"},
+                                                                             "amount_fx": {"type": "number"}},
+                                            "required": ["name", "amount", "amount_fx"], "additionalProperties": False}},
         "notes": {"type": "string"},
         "decl_no": {"type": "string"}, "decl_date": {"type": "string"}, "customs_office": {"type": "string"},
         "tax_base": {"type": "number"}, "import_vat": {"type": "number"}, "pay_amount_fx": {"type": "number"},
