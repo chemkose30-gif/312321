@@ -43,6 +43,7 @@ async def lifespan(_app):
     threading.Thread(target=unipass_loop, daemon=True).start()
     threading.Thread(target=ecweb_loop, daemon=True).start()
     threading.Thread(target=imp_auto_loop, daemon=True).start()
+    threading.Thread(target=settle_auto_refee, daemon=True).start()
     try:
         with db() as c:
             merge_auto_bl_shipments(c)       # 예전에 따로 생긴 B/L 자동 등록 건 정리
@@ -4441,7 +4442,17 @@ def settle_body(r: dict) -> "CostIn":
                   items=[CostItemIn(**{k: i.get(k) or (0 if k != "item" else "") for k in ("item", "qty", "unit_fx", "duty",
                                                                                         "stamp_food", "stamp_chem")})
                          for i in r.get("items") or [] if i.get("item") and i.get("qty")],
-                  fees=[CostFeeIn(name=f["name"], amount=f.get("amount") or 0) for f in r.get("fees") or [] if f.get("name")])
+                  fees=[CostFeeIn(name=f["name"], amount=f.get("amount") or 0) for f in with_remit_fee(r.get("fees") or []) if f.get("name")])
+
+
+REMIT_FEE = 8000   # 송금전신료 — 은행에서 내는 돈이라 정산서에 없음. 회사 원가계산서는 늘 8,000원을 넣음
+
+
+def with_remit_fee(fees: list) -> list:
+    """정산서에서 읽은 통관수수료에 송금전신료가 없으면 8,000원을 더함."""
+    if any(re.search(r"송금|전신", f.get("name") or "") and (f.get("amount") or 0) for f in fees):
+        return fees
+    return [x for x in fees if not re.search(r"송금|전신", x.get("name") or "")] + [{"name": "송금전신료", "amount": REMIT_FEE}]
 
 
 def settle_auto_run():
@@ -4475,6 +4486,31 @@ def settle_auto_run():
                                        " — 송금환율 확인 필요 (이익분석 → 원가계산서)")
     finally:
         SETTLE_LOCK.release()
+
+
+def settle_auto_refee():
+    """한 번만: 송금전신료 없이 자동 작성된(아직 확인 전) 원가계산서를 8,000원 넣어 다시 계산."""
+    time.sleep(5)
+    try:
+        with db() as c:
+            if get_setting(c, "settle_refee_v", "") == "1":
+                return
+            rows = c.execute("SELECT id, extract FROM settlements WHERE status = 'auto' AND extract != ''").fetchall()
+        n = 0
+        for x in rows:
+            try:
+                body = settle_body(json.loads(x["extract"]))
+                res = cost_compute(body)
+                with db() as c:
+                    cost_save(c, body, res, x["id"], status="auto")
+                n += 1
+            except Exception as e:
+                print(f"[cost] 송금전신료 다시 계산 못함 정산서 {x['id']}: {e}", flush=True)
+        with db() as c:
+            set_setting(c, "settle_refee_v", "1")
+        print(f"[cost] 자동 작성 원가계산서 {n}건에 송금전신료 반영", flush=True)
+    except Exception as e:
+        print(f"[cost] 송금전신료 반영 실패: {e}", flush=True)
 
 
 def settle_auto_soon():

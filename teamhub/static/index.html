@@ -4158,7 +4158,15 @@ async function openCostMake(after, prefill, settleId) {
           if (hit) $('[name=famt]', hit).value = fe.amount;
           else { $('#cmFees', bg).insertAdjacentHTML('beforeend', feeRows([fe.name])); $('[name=famt]', $$('#cmFees .row', bg).pop()).value = fe.amount; }
         }
-        note.innerHTML = `✅ 읽었습니다${d.bl_no ? ` (B/L ${esc(d.bl_no)})` : ''} — <b>숫자를 한 번 확인하세요.</b>${d.notes ? ' ' + esc(d.notes) : ''}${!d.remit_rate ? ' <span class="down">송금 환율이 서류에 없어 신고 환율을 넣었습니다.</span>' : ''}`;
+        // 송금전신료는 은행 비용이라 정산서에 없음 → 비어 있으면 8,000원
+        let feeAdded = false;
+        const rr = $$('#cmFees .row', bg).filter(r => /송금|전신/.test($('[name=fname]', r).value));
+        if (!rr.some(r => +$('[name=famt]', r).value)) {
+          let r = rr[0];
+          if (!r) { $('#cmFees', bg).insertAdjacentHTML('afterbegin', feeRows(['송금전신료'])); r = $('#cmFees .row', bg); }
+          $('[name=famt]', r).value = 8000; feeAdded = true;
+        }
+        note.innerHTML = `✅ 읽었습니다${d.bl_no ? ` (B/L ${esc(d.bl_no)})` : ''} — <b>숫자를 한 번 확인하세요.</b>${d.notes ? ' ' + esc(d.notes) : ''}${!d.remit_rate ? ' <span class="down">송금 환율이 서류에 없어 신고 환율을 넣었습니다.</span>' : ''}${feeAdded ? ' <span style="color:#b45309">송금전신료는 정산서에 없어 8,000원을 넣었습니다.</span>' : ''}`;
       if (!d.remit_rate) { remitAuto = true; remitLook(); }   // 송금 폴더 이름에 적힌 게 있으면 그걸로
       calc();
     };
