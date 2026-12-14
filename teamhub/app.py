@@ -4347,10 +4347,64 @@ def _settle_match(c) -> list:
             s["real"] = find(s, auto_files | taken)
             if s["real"]:
                 taken.add(s["real"]["filename"])
-        s.pop("_items", None)
         s["cost"] = hit
         out.append(s)
+    _settle_pair_bills(out)
+    for s in out:
+        s.pop("_items", None)
     return out
+
+
+def settle_kind(filename: str) -> str:
+    """'청구서'(관세사 통관 예상경비 — 미리 받는 돈) / '정산서'(실제 쓴 돈 정산 — 원가계산서는 이걸로)."""
+    base = (filename or "").replace("\\", "/").split("/")[-1]
+    if "정산" in base:
+        return "settle"
+    if "청구" in base:
+        return "bill"
+    return "settle"
+
+
+def _settle_pair_bills(rows: list):
+    """청구서마다 같은 건의 정산서(같은 공급사·±20일, 품목을 알면 품목도)가 있으면 bill_of = 그 정산서 id."""
+    sets = [r for r in rows if settle_kind(r["filename"]) == "settle"]
+    for r in rows:
+        r["kind"] = settle_kind(r["filename"])
+        r["bill_of"] = None
+        if r["kind"] != "bill" or not r["doc_date"]:
+            continue
+        try:
+            bd = datetime.strptime(r["doc_date"], "%Y-%m-%d")
+        except ValueError:
+            continue
+        best = None
+        for t in sets:
+            if not t["doc_date"] or not _sup_same(r["supplier"], t["supplier"]):
+                continue
+            try:
+                gap = abs((datetime.strptime(t["doc_date"], "%Y-%m-%d") - bd).days)
+            except ValueError:
+                continue
+            if gap > 20:
+                continue
+            if r.get("_items") and t.get("_items") and not any(_item_same(a, b) for a in r["_items"] for b in t["_items"]):
+                continue
+            if not best or gap < best[0]:
+                best = (gap, t["id"])
+        if best:
+            r["bill_of"] = best[1]
+
+
+def settle_drop_bills(c, rows: list) -> int:
+    """정산서가 온 청구서: 청구서로 자동 작성해 둔 원가계산서는 지우고 청구서는 '필요 없음'으로 (정산서로 다시 만듦)."""
+    n = 0
+    for r in rows:
+        if r.get("bill_of") and r["status"] in ("new", "read", "auto"):
+            if r["status"] == "auto" and r["cost_filename"]:
+                c.execute("DELETE FROM cost_sheets WHERE filename = ?", (r["cost_filename"],))
+            c.execute("UPDATE settlements SET status = 'skip', error = '정산서가 있어 청구서는 안 씀' WHERE id = ?", (r["id"],))
+            n += 1
+    return n
 
 
 def settle_use_real(c, rows: list) -> int:
@@ -4583,7 +4637,7 @@ def settle_auto_run():
             if not settle_auto_on(c):
                 return
             since = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
-            todo = [x for x in _settle_match(c) if not x["cost"] and x["status"] in ("new", "read")
+            todo = [x for x in _settle_match(c) if not x["cost"] and x["status"] in ("new", "read") and x["kind"] == "settle"
                     and (x["doc_date"] or "9") >= since and not x["error"]]
         for x in todo[:30]:
             try:
@@ -4668,6 +4722,9 @@ def settlements_list(user: dict = Depends(current_user)):
         if not can_see_cost(c, user):
             raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
         rows = _settle_match(c)
+        if settle_drop_bills(c, rows):    # 청구서로 만든 원가계산서를 지웠으면 정산서 쪽 짝을 다시 봄
+            rows = _settle_match(c)
+            settle_auto_soon()
         settle_use_real(c, rows)
         auto_on = settle_auto_on(c)
     todo = [r for r in rows if not r["cost"] and r["status"] not in ("done", "skip", "auto")]
