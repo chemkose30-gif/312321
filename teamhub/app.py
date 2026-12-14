@@ -4278,25 +4278,47 @@ def _settle_match(c) -> list:
     near.sort(key=lambda t: t[0])
     import bisect
     keys = [t[0] for t in near]
+    rows = [dict(s) for s in c.execute("SELECT id, filename, doc_date, supplier, status, cost_filename, error, extract != '' AS has_extract"
+                                         " FROM settlements ORDER BY doc_date DESC, id DESC")]
+    auto_files = {s["cost_filename"] for s in rows if s["status"] == "auto" and s["cost_filename"]}
+
+    def find(s, skip=()):
+        if not s["doc_date"]:
+            return None
+        try:
+            sd = datetime.strptime(s["doc_date"], "%Y-%m-%d").toordinal()
+        except ValueError:
+            return None
+        sup = re.sub(r"[^a-z가-힣]", "", (s["supplier"] or "").lower())[:4]
+        for od, xs, x in near[bisect.bisect_left(keys, sd - 10):bisect.bisect_right(keys, sd + 10)]:
+            if x["filename"] in skip:
+                continue
+            if not sup or sup in xs or _sup_same(s["supplier"], x["supplier"]):
+                return x
+        return None
     out = []
-    for s in c.execute("SELECT id, filename, doc_date, supplier, status, cost_filename, error, extract != '' AS has_extract"
-                       " FROM settlements ORDER BY doc_date DESC, id DESC"):
-        s = dict(s)
+    for s in rows:
         hit = sheets.get(s["cost_filename"]) if s["cost_filename"] else None
-        if not hit and s["doc_date"]:
-            try:
-                sd = datetime.strptime(s["doc_date"], "%Y-%m-%d").toordinal()
-            except ValueError:
-                sd = None
-            sup = re.sub(r"[^a-z가-힣]", "", (s["supplier"] or "").lower())[:4]
-            if sd is not None:
-                for od, xs, x in near[bisect.bisect_left(keys, sd - 10):bisect.bisect_right(keys, sd + 10)]:
-                    if not sup or sup in xs:
-                        hit = x
-                        break
+        if not hit:
+            hit = find(s)
+        if s["status"] == "auto":   # 자동 작성 뒤에 회사 원가계산서(원가계산 폴더)가 올라왔는지
+            s["real"] = find(s, auto_files)
         s["cost"] = hit
         out.append(s)
     return out
+
+
+def settle_use_real(c, rows: list) -> int:
+    """자동 작성한 원가계산서와 같은 건의 회사 원가계산서가 올라왔으면 → 자동 것은 지우고 회사 것을 씀 (확인 필요 목록에서 빠짐)."""
+    n = 0
+    for s in rows:
+        if s["status"] == "auto" and s.get("real"):
+            if s["cost_filename"]:
+                c.execute("DELETE FROM cost_sheets WHERE filename = ?", (s["cost_filename"],))
+            c.execute("UPDATE settlements SET status = 'done', cost_filename = ? WHERE id = ?", (s["real"]["filename"], s["id"]))
+            s["status"], s["cost_filename"], s["cost"] = "done", s["real"]["filename"], s["real"]
+            n += 1
+    return n
 
 
 SETTLE_LOCK = threading.Lock()
@@ -4601,6 +4623,7 @@ def settlements_list(user: dict = Depends(current_user)):
         if not can_see_cost(c, user):
             raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
         rows = _settle_match(c)
+        settle_use_real(c, rows)
         auto_on = settle_auto_on(c)
     todo = [r for r in rows if not r["cost"] and r["status"] not in ("done", "skip", "auto")]
     auto = [r for r in rows if r["status"] == "auto"]
