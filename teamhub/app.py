@@ -48,6 +48,7 @@ async def lifespan(_app):
     threading.Thread(target=cost_supplier_fix, daemon=True).start()
     threading.Thread(target=cost_date_fix, daemon=True).start()
     threading.Thread(target=cost_bad_reset, daemon=True).start()
+    threading.Thread(target=cost_parse_mark, daemon=True).start()
     try:
         with db() as c:
             merge_auto_bl_shipments(c)       # 예전에 따로 생긴 B/L 자동 등록 건 정리
@@ -3811,35 +3812,60 @@ def parse_cost_sheet(filename: str, data: bytes) -> dict:
         m = re.search(r"INVOICE\s*NO\.?\s*:?\s*(\S+)", t, re.I)
         if m and not out["invoice"]:
             out["invoice"] = m[1]
-    # 첫 표(송금): 품목 | 수량 | 단가(외화/kg)… | 단가(원/kg)
-    def table(start_word):
+    # 첫 표(송금): 품목 | 수량 | 단가(외화/kg)… | 단가(원/kg) — 통화가 둘이면(USD·CHF) 같은 줄 오른쪽에 표가 하나 더 있음
+    def blocks(start_word):
+        """'품목' 머리글이 있는 표 → [(머리글[], 몸통 줄[])] — 같은 머리글 줄에 '품목' 칸이 여러 개면 칸마다 따로(오른쪽으로 이어진 표)."""
         for i, r in enumerate(rows):
-            if r and r[0].replace(" ", "") == "품목" and any(start_word in x.replace(" ", "") for x in rows[i] + rows[min(i + 2, len(rows) - 1)]):
-                hdr = [" ".join(x) for x in zip(*[(rows[k] + [""] * 20)[:20] for k in range(i, min(i + 3, len(rows)))])]
+            if not (r and r[0].replace(" ", "") == "품목"):
+                continue
+            if not any(start_word in x.replace(" ", "") for x in rows[i] + rows[min(i + 2, len(rows) - 1)]):
+                continue
+            starts = [c for c, x in enumerate(r) if x.replace(" ", "") == "품목"]
+            out_b = []
+            for k, c0 in enumerate(starts):
+                c1 = starts[k + 1] if k + 1 < len(starts) else 60
+                sub = lambda rr: (rr + [""] * 60)[c0:c1]
+                hdr = [" ".join(x) for x in zip(*[sub(rows[q]) for q in range(i, min(i + 2, len(rows)))])]
                 body = []
                 for r2 in rows[i + 1:]:
-                    if r2 and r2[0].replace(" ", "") in ("합계", "계"):
+                    s2 = sub(r2)
+                    if s2[0].replace(" ", "") in ("합계", "계"):
                         break
-                    if r2 and r2[0] and num(r2[1] if len(r2) > 1 else ""):
-                        body.append(r2)
-                return hdr, body
-        return None, []
-    h1, b1 = table("단가")
-    h2, b2 = table("수입단가")
+                    if s2[0] and num(s2[1]):
+                        body.append(s2)
+                out_b.append((hdr, body))
+            return out_b
+        return []
+    b1s = blocks("단가")
+    b2s = blocks("수입단가")
+    h2, b2 = b2s[0] if b2s else (None, [])
     landed_col = next((k for k, h in enumerate(h2 or []) if "수입단가" in h.replace(" ", "")), None)
-    krw_col = next((k for k, h in enumerate(h1 or []) if "원/kg" in h.replace(" ", "").lower() and "단가" in h), None)
-    fx_col = next((k for k, h in enumerate(h1 or []) if re.search(r"(usd|eur|gbp|jpy|cny|chf)\S*/kg", h.replace(" ", "").lower())
-                   and num(next((r[k] for r in b1 if k < len(r) and num(r[k])), ""))), None)
-    landed = {r[0].strip().lower(): num(r[landed_col]) for r in b2 if landed_col is not None and landed_col < len(r)}
-    for r in b1:
-        name = r[0].strip()
-        out["items"].append({"item": name, "qty": num(r[1]) or 0,
-                             "unit_fx": num(r[fx_col]) if fx_col is not None and fx_col < len(r) else None,
-                             "unit_krw": num(r[krw_col]) if krw_col is not None and krw_col < len(r) else None,
-                             "landed": landed.get(name.lower())})
-    if not out["items"]:   # 송금 표가 없으면 통관 표만으로
-        out["items"] = [{"item": r[0].strip(), "qty": num(r[1]) or 0, "unit_fx": None, "unit_krw": None,
-                         "landed": num(r[landed_col]) if landed_col is not None and landed_col < len(r) else None} for r in b2]
+    fx_cur = None
+    price = {}      # 품목(소문자) → (외화 단가, 원화 단가, 수량, 이름)
+    for h1, b1 in b1s:
+        krw_col = next((k for k, h in enumerate(h1) if "원/kg" in h.replace(" ", "").lower() and "단가" in h), None)
+        fx_col = next((k for k, h in enumerate(h1) if re.search(r"(usd|eur|gbp|jpy|cny|chf)\S*/kg", h.replace(" ", "").lower())
+                       and any(k < len(r) and num(r[k]) for r in b1)), None)
+        if fx_col is not None and fx_cur is None:
+            fx_cur = re.search(r"(usd|eur|gbp|jpy|cny|chf)", h1[fx_col].lower())[1]
+        for r in b1:
+            nm = r[0].strip()
+            price.setdefault(nm.lower(), (num(r[fx_col]) if fx_col is not None and fx_col < len(r) else None,
+                                          num(r[krw_col]) if krw_col is not None and krw_col < len(r) else None,
+                                          num(r[1]) or 0, nm))
+    if b2 and landed_col is not None:
+        # 통관 표에는 품목이 다 있음 (송금 표가 통화별로 나뉘어도) → 이 표의 품목을 기준으로
+        for r in b2:
+            nm = r[0].strip()
+            fx, krw, q, _ = price.get(nm.lower(), (None, None, 0, nm))
+            out["items"].append({"item": nm, "qty": num(r[1]) or q or 0, "unit_fx": fx, "unit_krw": krw,
+                                 "landed": num(r[landed_col]) if landed_col < len(r) else None})
+    else:
+        for fx, krw, q, nm in price.values():
+            out["items"].append({"item": nm, "qty": q, "unit_fx": fx, "unit_krw": krw, "landed": None})
+    h1, fx_col = ((b1s[0][0], 0) if b1s else ([""], None))
+    if fx_cur:
+        h1, fx_col = [f"({fx_cur}/kg)"], 0     # 아래 엔화(100엔 기준) 확인용
     for it in out["items"]:
         if not it["landed"]:
             it["landed"] = it["unit_krw"]
@@ -4799,6 +4825,17 @@ def cost_date_fix():
         print(f"[cost] 통관일 바로잡기 실패: {e}", flush=True)
 
 
+COST_PARSE_V = "3"   # 원가계산서 읽는 방법을 고칠 때마다 올림 (3: 엔화 100엔 기준, 통화별로 나뉜 송금 표, 통관일 오류)
+
+
+def cost_parse_mark():
+    with db() as c:
+        if get_setting(c, "cost_parse_v", "") != COST_PARSE_V:
+            set_setting(c, "cost_parse_v", COST_PARSE_V)
+            set_setting(c, "cost_parse_since", now())
+            print(f"[cost] 원가계산서 읽는 방법이 바뀜(v{COST_PARSE_V}) — 다음 PC 업로드·폴더 올리기 때 모두 한 번 다시 읽음", flush=True)
+
+
 def cost_bad_reset():
     try:
         with db() as c:
@@ -4882,8 +4919,9 @@ def settle_auto_soon():
 def costs_known(user: dict = Depends(upload_user)):
     """이미 올라온(또는 원가계산서가 아니라 못 읽은) 원가계산서 파일 이름 — 사무실 PC 가 새 파일만 올리게."""
     with db() as c:
-        # 1kg 에 100만 원이 넘게 읽힌 원가계산서(엔화 100엔 기준 환율 때문에 100배로 읽힘)는 빼서 폴더 올리기 때 다시 읽게
-        names = {r[0] for r in c.execute("SELECT filename FROM cost_sheets GROUP BY filename HAVING MAX(COALESCE(landed, 0)) < 1000000")}
+        # 읽는 방법을 고친 뒤(COST_PARSE_V)에 올라온 것만 '이미 있음' → 그 전 것은 PC 업로드·폴더 올리기 때 한 번 다시 읽음
+        since = get_setting(c, "cost_parse_since", "")
+        names = {r[0] for r in c.execute("SELECT filename FROM cost_sheets GROUP BY filename HAVING MAX(uploaded_at) >= ?", (since,))}
         names |= set(json.loads(get_setting(c, "cost_bad_files", "{}") or "{}"))
     return [urllib.parse.quote(n) for n in names]
 
