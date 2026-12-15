@@ -1,0 +1,32 @@
+# GitHub Actions 로 매일 자동 실행하는 예시.
+# 사용하려면 이 파일을 저장소 루트의 .github/workflows/trading-bot.yml 로 복사하고,
+# 저장소 Settings > Secrets and variables > Actions 에 KIS_APPKEY 등을 등록하세요.
+# (sim 브로커는 가상계좌 파일이 매번 사라지므로 Actions 에서는 kis / alpaca 만 의미가 있습니다.)
+name: trading-bot
+on:
+  schedule:
+    - cron: "40 15 * * 1-5"   # UTC 15:40 = 한국 00:40 = 미국장 개장 후 (서머타임 무관하게 장중)
+  workflow_dispatch: {}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: trading-bot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python run.py
+        env:
+          BROKER: kis
+          LIVE: "false"            # 실전 전환은 충분히 모의로 돌려본 뒤에
+          PRESET: growth
+          KILL_SWITCH_USD: "250"
+          KIS_APPKEY: ${{ secrets.KIS_APPKEY }}
+          KIS_APPSECRET: ${{ secrets.KIS_APPSECRET }}
+          KIS_ACCOUNT: ${{ secrets.KIS_ACCOUNT }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
