@@ -3812,11 +3812,15 @@ async function drawCostCheck(year) {
         <br>③ <b>날짜가 멀어 못 붙임 ${d.cats.date || 0}줄</b> — 일계장 매입처 칸의 통관일(예: LYS 260915)이 원가계산서 통관일과 맞는지 확인하세요.
         <br>🏠 <b>국내 매입</b> — 원가계산서가 아니라 매입 거래명세서라 대조하지 않음${d.n_domestic ? ` (<b>${d.n_domestic}줄</b> 뺌)` : ''}. 매입처에 이 말이 있으면 국내 매입으로 봄: <input id="ccSkipSup" value="${esc((d.skip_sup || []).join(', '))}" placeholder="예: 내자, 영은" style="width:260px;display:inline-block;padding:2px 6px"> <button class="btn sm" id="ccSkipSave">저장</button>
         ${d.n_ignored ? `<br>🚫 대조 안 함: ${d.n_ignored}줄 (${d.ignored.slice(0, 8).map(n => `${esc(n)} <a href="#" data-unig="${esc(n)}">되돌리기</a>`).join(', ')}${d.ignored.length > 8 ? ' …' : ''})` : ''}
-        ${d.aliases.length ? `<br>🔗 연결해 둔 품목 ${d.aliases.length}개` : ''}
+        ${d.aliases.length ? `<br><details id="ccAl" ${cc.al ? 'open' : ''} style="display:inline-block;vertical-align:top"><summary style="cursor:pointer">🔗 연결해 둔 품목 ${d.aliases.length}개${d.aliases.some(a => !a.found) ? ` <span class="down">(원가계산서에 없는 이름 ${d.aliases.filter(a => !a.found).length}개)</span>` : ''}</summary>
+          <table class="an-table" style="font-size:12px;margin:4px 0"><thead><tr><th>일계장 품목</th><th>원가계산서 품목 이름</th><th class="num">찾은 줄</th><th></th></tr></thead><tbody>
+          ${d.aliases.map((a, j) => `<tr><td>${esc(a.item)}</td><td>${esc(a.target)}</td><td class="num">${a.found ? a.found : '<span class="down">없음</span>'}</td>
+            <td style="white-space:nowrap"><button class="btn sm" data-aled="${j}">✏ 고치기</button> <button class="btn sm" data-alrm="${j}">🗑</button></td></tr>`).join('')}
+          </tbody></table><div class="muted">연결은 "어느 이름으로 찾을지"만 바꿉니다. 통관일이 ±7일 넘게 다르면 📄 이 원가계산서로 붙이기를 쓰세요.</div></details>` : ''}
         <br>📥 이카운트 판매 ${d.ec_lines}줄 중 통관일자가 적힌 줄 <b>${d.ec_has_lot}</b>줄 — 일계장 매입처 칸에 통관일이 없으면 같은 날·거래처·품목 이카운트 줄의 통관일자로 찾습니다.${d.ec_lines && !d.ec_has_lot ? ' <span class="down">이카운트 판매 자료에 통관일자가 하나도 없습니다 — 이카운트에서 판매 현황을 받을 때 <b>통관일자 칸</b>도 넣어 주세요.</span>' : ''}</div>
       <div class="qscroll" style="max-height:480px;overflow:auto"><table class="an-table"><thead><tr><th>품목 (일계장)</th><th class="num">줄</th><th class="num">매입 금액</th><th></th><th>이유</th></tr></thead><tbody>
       ${d.groups.map((g, i) => `<tr><td><b>${esc(g.item)}</b><br><a href="#" data-lines="${i}" style="font-size:12px">▸ 출고 ${g.n}건 보기</a> <small class="muted">${esc(g.first.slice(5))}~${esc(g.last.slice(5))}</small></td><td class="num">${g.n}</td><td class="num">${won(g.amount)}</td>
-        <td style="white-space:nowrap">${(g.sheets || []).length ? `<select data-shsel="${i}" style="width:auto;max-width:260px;margin-bottom:3px" title="이 품목의 출고 ${g.n}건을 고른 원가계산서로 붙입니다 (통관일이 달라 자동으로 못 붙인 것)"><option value="">📄 이 원가계산서로 붙이기…</option>${g.sheets.map((x, j) => `<option value="${j}">${esc(x.customs_date)} ${esc(x.supplier)} · ${esc(x.item)} (${won(x.landed)}원${x.gap ? `, ${x.gap}일 차이` : ''})</option>`).join('')}</select><br>` : ''}${g.cat === 'nosheet' ? '' : `<select data-alsel="${i}" style="width:auto;max-width:200px"><option value="">🔗 원가계산서 품목…</option>${g.suggest.map(n => `<option>${esc(n)}</option>`).join('')}<option value="?">직접 입력…</option></select>`}
+        <td style="white-space:nowrap">${(g.sheets || []).length ? `<select data-shsel="${i}" style="width:auto;max-width:260px;margin-bottom:3px" title="이 품목의 출고 ${g.n}건을 고른 원가계산서로 붙입니다 (통관일이 달라 자동으로 못 붙인 것)"><option value="">📄 이 원가계산서로 붙이기…</option>${g.sheets.map((x, j) => `<option value="${j}">${esc(x.customs_date)} ${esc(x.supplier)} · ${esc(x.item)} (${won(x.landed)}원${x.gap ? `, ${x.gap}일 차이` : ''})</option>`).join('')}</select><br>` : ''}${g.cat === 'nosheet' ? '' : `<select data-alsel="${i}" style="width:auto;max-width:200px"><option value="">🔗 원가계산서 품목…</option>${g.suggest.map(n => `<option>${esc(n)}</option>`).join('')}<option value="?">목록에서 찾기·직접 입력…</option></select>`}
           ${g.sup_pair ? `<button class="btn sm primary" data-supal="${i}" title="일계장 매입처 이름과 원가계산서 공급사 이름이 같은 회사">🏢 ${esc(g.sup_pair[0])} = ${esc(g.sup_pair[1])}</button><br>` : ''}
           <button class="btn sm" data-ig="${i}" title="국내 매입·샘플 등 원가계산서가 없는 품목 — 원가 대조에서 뺌">🚫 대조 안 함</button></td>
         <td><small class="${g.cat === 'nosheet' ? '' : 'muted'}">${['nosheet', 'name', 'date'].indexOf(g.cat) + 1 ? '①②③'[['nosheet', 'name', 'date'].indexOf(g.cat)] : ''} ${esc(g.reason)}</small></td></tr>
@@ -3851,12 +3855,36 @@ async function drawCostCheck(year) {
       lines: (g.lines || []).map(l => ({date: l.date, item: g.item, supplier: l.supplier}))}});
     toast(`📄 '${g.item}' 출고 ${(g.lines || []).length}건을 ${x.customs_date} ${x.supplier} 원가계산서에 붙였습니다.`); drawCostCheck(year);
   });
+  // 🔗 연결: 원가계산서 품목 이름 고르기 (브라우저 입력창 대신 — 목록에서 고르거나 적으면 비슷한 이름도 찾음)
+  const pickAlias = (item, cur, key) => openModal(`<h2>🔗 원가계산서 품목과 연결</h2>
+    <div class="muted" style="font-size:13px;margin-bottom:8px">일계장 품목 <b>${esc(item)}</b> 을(를) 원가계산서의 어느 품목으로 찾을까요?<br>원가계산서 <b>안에 적힌 품목 이름</b>을 고르세요 (파일 이름 말고). 코드·대소문자가 조금 달라도 찾습니다.</div>
+    <form><input id="alIn" list="alNames" value="${esc(cur || '')}" placeholder="예: MAYOL 957230" autocomplete="off" style="width:100%"><datalist id="alNames"></datalist>
+    <div class="err"></div><div class="actions"><button type="button" class="btn" data-close>닫기</button><button class="btn primary">연결</button></div></form>`, (bg, close) => {
+    api('/api/costs/item-names').then(ns => { $('#alNames', bg).innerHTML = ns.map(n => `<option value="${esc(n)}">`).join(''); }).catch(() => {});
+    $('#alIn', bg).focus();
+    $('form', bg).onsubmit = async e => {
+      e.preventDefault();
+      const target = $('#alIn', bg).value.trim(); if (!target) return;
+      try {
+        const r = await api('/api/costs/alias', {method: 'POST', body: {item, key, target}});
+        close(); toast(`🔗 '${item}' → '${target}' (원가계산서 ${r.found}줄) 로 연결했습니다.`); drawCostCheck(year);
+      } catch (err) { $('.err', bg).textContent = err.message; }
+    };
+  });
   $$('[data-alsel]', box).forEach(sel => sel.onchange = async () => {
-    const g = d.groups[+sel.dataset.alsel]; let target = sel.value;
-    if (target === '?') target = (prompt(`'${g.item}' 을(를) 원가계산서의 어느 품목으로 찾을까요? (원가계산서에 적힌 품목 이름)`) || '').trim();
-    if (!target) { sel.value = ''; return; }
-    await api('/api/costs/alias', {method: 'POST', body: {item: g.item, target}});
-    toast(`🔗 '${g.item}' → '${target}' 로 연결했습니다.`); drawCostCheck(year);
+    const g = d.groups[+sel.dataset.alsel]; const target = sel.value; sel.value = '';
+    if (target === '?') return pickAlias(g.item, '');
+    if (!target) return;
+    try { const r = await api('/api/costs/alias', {method: 'POST', body: {item: g.item, target}});
+      toast(`🔗 '${g.item}' → '${target}' (원가계산서 ${r.found}줄) 로 연결했습니다.`); drawCostCheck(year); }
+    catch (err) { alert(err.message); }
+  });
+  if ($('#ccAl')) $('#ccAl').ontoggle = e => { cc.al = e.target.open; };
+  $$('[data-aled]', box).forEach(b => b.onclick = () => { const a = d.aliases[+b.dataset.aled]; pickAlias(a.item, a.target, a.key); });
+  $$('[data-alrm]', box).forEach(b => b.onclick = async () => {
+    const a = d.aliases[+b.dataset.alrm];
+    if (!confirm(`'${a.item}' → '${a.target}' 연결을 지울까요?`)) return;
+    await api('/api/costs/alias', {method: 'POST', body: {key: a.key, item: a.item, target: ''}}); drawCostCheck(year);
   });
   $$('[data-ig]', box).forEach(b => b.onclick = async () => {
     const g = d.groups[+b.dataset.ig];

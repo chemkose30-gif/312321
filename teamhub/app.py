@@ -6066,11 +6066,38 @@ def cost_index(c) -> dict:
         idx.setdefault(_item_key(item_base(r["item"])), []).append(r)
     global _SUP_ALIAS
     _SUP_ALIAS = cost_sup_alias(c)
-    for src, target in cost_alias(c).items():     # 🔗 일계장 품목 이름 → 원가계산서 품목 (사람이 연결해 둔 것)
-        rows_t = idx.get(_item_key(item_base(target)))
-        if rows_t and src not in idx:
-            idx[src] = rows_t
+    for src, v in cost_alias(c).items():     # 🔗 일계장 품목 이름 → 원가계산서 품목 (사람이 연결해 둔 것)
+        rows_t = _alias_rows(idx, _alias_target(v))
+        if rows_t:
+            have = {id(x) for x in idx.get(src, [])}
+            idx[src] = sorted(idx.get(src, []) + [x for x in rows_t if id(x) not in have],
+                              key=lambda x: (x["customs_date"] or "", x["id"]))
     return idx
+
+
+def _alias_target(v) -> str:
+    return v.get("target", "") if isinstance(v, dict) else str(v or "")
+
+
+def _alias_rows(idx: dict, target: str) -> list:
+    """연결한 원가계산서 품목 이름 → 원가계산서 줄들. 글자가 정확히 같지 않아도
+    ('MAYOL' → 'MAYOL 957230'·'957230 MAYOL', 'Ambrox DL' → 'AMBROX DL 909120') 찾음."""
+    if not target:
+        return []
+    rows = idx.get(_item_key(item_base(target)))
+    if rows:
+        return list(rows)
+    tk = _item_key(_CODE_TOKEN.sub(" ", item_base(target)))
+    hit, seen = [], set()
+    for k, rs in idx.items():
+        for x in rs:
+            if id(x) in seen:    # 연결로 생긴 이름에도 같은 줄이 들어 있음
+                continue
+            xk = _item_key(_CODE_TOKEN.sub(" ", item_base(x["item"])))
+            if xk and (xk == tk or (len(tk) >= 5 and _item_same(x["item"], target))):
+                seen.add(id(x))
+                hit.append(x)
+    return hit
 
 
 _SUP_ALIAS = {}   # 일계장 매입처 단어(소문자) → 원가계산서 공급사 (예: 'zjc' → 'Zhejiang Jiacheng') — cost_index 때 읽음
@@ -6190,17 +6217,36 @@ def _miss_cat(reason: str) -> str:
 def costs_alias(body: dict, user: dict = Depends(admin_user)):
     """🔗 일계장 품목 → 원가계산서 품목 연결 (target 이 비면 연결 해제)."""
     item, target = (body.get("item") or "").strip(), (body.get("target") or "").strip()
-    if not item:
+    key = (body.get("key") or "").strip()
+    if not item and not key:
         raise HTTPException(400, "품목이 없습니다.")
+    if target and (re.search(r"\.xlsx?\b|원가계산", target, re.I) or len(target) > 120):
+        raise HTTPException(400, "원가계산서 파일 이름이 아니라, 원가계산서 안에 적힌 품목 이름을 넣어 주세요 (예: MAYOL 957230).")
     with db() as c:
-        al = cost_alias(c)
-        k = _item_key(item_base(item))
         if target:
-            al[k] = target
+            idx = cost_index(c)
+            found = _alias_rows(idx, target)
+            if not found:
+                raise HTTPException(400, f"원가계산서에 '{target}' 와(과) 같거나 비슷한 품목이 없습니다. 목록에서 골라 주세요.")
+        al = cost_alias(c)
+        k = key or _item_key(item_base(item))
+        if target:
+            al[k] = {"target": target, "item": item or (al.get(k, {}).get("item", "") if isinstance(al.get(k), dict) else "")}
         else:
             al.pop(k, None)
         set_setting(c, "cost_alias", json.dumps(al, ensure_ascii=False))
-    return {"ok": True}
+    return {"ok": True, "found": len(found) if target else 0}
+
+
+@app.get("/api/costs/item-names")
+def costs_item_names(user: dict = Depends(current_user)):
+    """연결할 때 고를 원가계산서 품목 이름들 (회사 원가계산서 것 먼저)."""
+    with db() as c:
+        if not can_see_cost(c, user):
+            raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
+        rows = c.execute("SELECT item, MAX(customs_date) d, SUM(substr(filename, 1, 5) != '원가계산_') n_co"
+                         " FROM cost_sheets WHERE item != '' GROUP BY item ORDER BY n_co > 0 DESC, d DESC").fetchall()
+    return [r[0] for r in rows]
 
 
 @app.post("/api/costs/ignore")
@@ -6252,6 +6298,10 @@ def _cost_cands_raw(idx: dict, item: str) -> list:
     key = _item_key(item_base(item))
     if idx.get(key):
         return idx[key]
+    if _CODE_TOKEN.search(item or ""):
+        k3 = _item_key(_CODE_TOKEN.sub(" ", item_base(item)))
+        if len(k3) >= 4 and idx.get(k3):      # 원가계산서엔 코드 없이 적힌 같은 품목
+            return idx[k3]
     if not _CODE_TOKEN.search(item or ""):
         # 원가계산서에는 제품코드가 붙어 있는 경우 ('MAYOL 957230', '957230 MAYOL') — 판매 품목에 코드가 없으면 코드를 떼고 비교
         cc = _cc(idx)
@@ -6628,13 +6678,19 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
     return {"year": year, "years": years, "sheets": n_sheets[0], "first": n_sheets[2], "last": n_sheets[1],
             "items": len(idx), "ok": ok, "diff": diff[:500], "missing": missing[:500], "n_diff": len(diff),
             "n_missing": len(missing), "tol": tol, "groups": grouped[:400], "cats": cats, "n_ignored": n_ignored,
-            "ignored": list(ignore.values()), "aliases": cost_alias_list(), "skip_sup": skip_sup, "n_domestic": n_domestic,
+            "ignored": list(ignore.values()), "aliases": cost_alias_list(idx), "skip_sup": skip_sup, "n_domestic": n_domestic,
             "ec_lines": ec_n, "ec_has_lot": ec_has}
 
 
-def cost_alias_list() -> list:
+def cost_alias_list(idx: dict = None) -> list:
     with db() as c:
-        return [{"key": k, "target": v} for k, v in cost_alias(c).items()]
+        al = cost_alias(c)
+    out = []
+    for k, v in al.items():
+        t = _alias_target(v)
+        out.append({"key": k, "item": (v.get("item") if isinstance(v, dict) else "") or k, "target": t,
+                    "found": len(_alias_rows(idx, t)) if idx is not None else None})
+    return out
 
 
 # ---- 📒 거래명세서로 일계장(매출액 · 매출품목 · 매입매출장) 만들기
