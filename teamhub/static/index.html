@@ -240,6 +240,33 @@ td.money{text-align:right;font-variant-numeric:tabular-nums}
   .notif-panel{width:290px}
   .grid2{grid-template-columns:1fr}
 }
+
+/* ---- 💬 AI 채팅 */
+#aiFab{position:fixed;right:20px;bottom:20px;z-index:900;width:54px;height:54px;border-radius:50%;border:0;background:var(--primary);color:#fff;
+  font-size:24px;box-shadow:0 4px 16px rgba(37,99,235,.35);cursor:pointer}
+#aiFab:hover{filter:brightness(1.08)}
+#aiPanel{position:fixed;right:20px;bottom:86px;z-index:901;width:min(560px,calc(100vw - 32px));height:min(680px,calc(100vh - 120px));
+  background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:0 10px 40px rgba(0,0,0,.18);display:flex;flex-direction:column;overflow:hidden}
+#aiPanel .ai-head{display:flex;align-items:center;gap:6px;padding:10px 12px;border-bottom:1px solid var(--line);font-weight:600}
+#aiPanel .ai-head select{flex:1;min-width:0;font-weight:400;font-size:13px}
+#aiPanel .ai-body{flex:1;overflow:auto;padding:12px;background:var(--bg)}
+#aiPanel .ai-msg{margin:0 0 12px;max-width:100%}
+#aiPanel .ai-user{margin-left:auto;width:fit-content;max-width:85%;background:var(--primary);color:#fff;padding:8px 12px;border-radius:12px 12px 2px 12px;white-space:pre-wrap;word-break:break-word}
+#aiPanel .ai-bot{background:var(--panel);border:1px solid var(--line);padding:10px 12px;border-radius:12px 12px 12px 2px;line-height:1.6;font-size:14px;overflow-x:auto}
+#aiPanel .ai-bot table{border-collapse:collapse;margin:6px 0;font-size:13px}
+#aiPanel .ai-bot th,#aiPanel .ai-bot td{border:1px solid var(--line);padding:3px 8px;text-align:left;white-space:nowrap}
+#aiPanel .ai-bot th{background:var(--bg)}
+#aiPanel .ai-bot code{background:var(--bg);padding:0 4px;border-radius:4px;font-size:12px}
+#aiPanel .ai-bot p{margin:0 0 6px}
+#aiPanel .ai-bot ul,#aiPanel .ai-bot ol{margin:4px 0 6px;padding-left:20px}
+#aiPanel .ai-q{font-size:12px;color:var(--muted);margin-top:6px}
+#aiPanel .ai-q pre{white-space:pre-wrap;font-size:11px;background:var(--bg);padding:6px;border-radius:6px;margin:4px 0}
+#aiPanel .ai-wait{color:var(--muted);font-size:13px}
+#aiPanel form{display:flex;gap:6px;padding:10px;border-top:1px solid var(--line)}
+#aiPanel textarea{flex:1;resize:none;height:44px;max-height:140px;font:inherit;font-size:14px}
+#aiPanel .ai-empty{color:var(--muted);font-size:13px;line-height:1.7}
+#aiPanel .ai-empty a{cursor:pointer}
+@media (max-width:600px){#aiPanel{right:8px;left:8px;width:auto;bottom:80px;height:calc(100vh - 100px)}#aiFab{right:14px;bottom:14px}}
 </style>
 </head>
 <body>
@@ -382,6 +409,7 @@ $('#loginForm').onsubmit = async e => {
 function logoutLocal() {
   state.token = null; state.me = null;
   localStorage.removeItem('th_token');
+  if (typeof aiClose === 'function') { aiClose(); $('#aiFab')?.remove(); }
   $('#app').classList.add('hidden'); $('#login').classList.remove('hidden');
   $('#modalRoot').innerHTML = '';
 }
@@ -424,6 +452,7 @@ async function boot() {
   refreshNotifs();
   openFromHash();
   pushInit();
+  aiChatInit();
 }
 
 // ===================================================== nav / dropdowns
@@ -5160,6 +5189,97 @@ async function openEcountSettings() {
 }
 
 boot();
+
+// ===================================================== 💬 AI 채팅 (TeamHub 자료를 말로 물어보기)
+function mdLite(src) {
+  // 아주 간단한 마크다운: 표, 제목, 목록, 굵게, 코드
+  const inline = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+  const lines = String(src || '').split('\n'); let out = '', i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const cells = r => r.trim().replace(/^\||\|$/g, '').split('|').map(x => x.trim());
+      out += '<table><thead><tr>' + cells(l).map(c => `<th>${inline(c)}</th>`).join('') + '</tr></thead><tbody>';
+      i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { out += '<tr>' + cells(lines[i]).map(c => `<td>${inline(c)}</td>`).join('') + '</tr>'; i++; }
+      out += '</tbody></table>'; continue;
+    }
+    if (/^\s*[-*] /.test(l)) { out += '<ul>'; while (i < lines.length && /^\s*[-*] /.test(lines[i])) { out += `<li>${inline(lines[i].replace(/^\s*[-*] /, ''))}</li>`; i++; } out += '</ul>'; continue; }
+    if (/^\s*\d+\. /.test(l)) { out += '<ol>'; while (i < lines.length && /^\s*\d+\. /.test(lines[i])) { out += `<li>${inline(lines[i].replace(/^\s*\d+\. /, ''))}</li>`; i++; } out += '</ol>'; continue; }
+    const h = l.match(/^(#{1,4})\s+(.*)$/);
+    if (h) { out += `<p><b>${inline(h[2])}</b></p>`; i++; continue; }
+    if (l.trim()) out += `<p>${inline(l)}</p>`;
+    i++;
+  }
+  return out;
+}
+
+var ai = {open: false, chat: 0, timer: null};   // var: logoutLocal 이 스크립트 끝보다 먼저 부를 수 있어서
+function aiChatInit() {
+  if ($('#aiFab')) return;
+  document.body.insertAdjacentHTML('beforeend', `<button id="aiFab" title="AI에게 물어보기">💬</button>`);
+  $('#aiFab').onclick = () => ai.open ? aiClose() : aiOpen();
+}
+function aiClose() { if (!ai) return; ai.open = false; clearTimeout(ai.timer); $('#aiPanel')?.remove(); }
+async function aiOpen(chatId) {
+  ai.open = true; $('#aiPanel')?.remove();
+  document.body.insertAdjacentHTML('beforeend', `<div id="aiPanel">
+    <div class="ai-head">💬 AI <select id="aiList"><option value="0">＋ 새 대화</option></select>
+      <button class="btn sm" id="aiDel" title="이 대화 지우기">🗑</button><button class="btn sm" id="aiX">✕</button></div>
+    <div class="ai-body" id="aiBody"></div>
+    <form id="aiForm"><textarea id="aiText" placeholder="예: Vanillin 재고 얼마나 있어? / 이번 달 서울향료 매출은? / 다음 주 입고 예정 품목은?"></textarea>
+      <button class="btn primary" id="aiSend">보내기</button></form></div>`);
+  $('#aiX').onclick = aiClose;
+  const d = await api('/api/ai/chats').catch(() => ({enabled: false, chats: []}));
+  $('#aiList').insertAdjacentHTML('beforeend', d.chats.map(c => `<option value="${c.id}">${esc(c.title)} · ${esc(c.updated_at.slice(5, 16))}</option>`).join(''));
+  $('#aiList').onchange = e => aiShow(+e.target.value);
+  $('#aiDel').onclick = async () => {
+    if (!ai.chat || !confirm('이 대화를 지울까요?')) return;
+    await api(`/api/ai/chats/${ai.chat}`, {method: 'DELETE'}); aiOpen(0);
+  };
+  const ta = $('#aiText');
+  ta.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#aiForm').requestSubmit(); } };
+  ta.oninput = () => { ta.style.height = 'auto'; ta.style.height = Math.min(140, ta.scrollHeight) + 'px'; };
+  $('#aiForm').onsubmit = async e => {
+    e.preventDefault();
+    const text = ta.value.trim(); if (!text) return;
+    $('#aiSend').disabled = true;
+    try {
+      const r = await api('/api/ai/chat', {method: 'POST', body: {chat_id: ai.chat || null, text}});
+      ta.value = ''; ta.style.height = '';
+      if (!ai.chat) { $('#aiList').insertAdjacentHTML('beforeend', `<option value="${r.chat_id}">${esc(text.slice(0, 60))}</option>`); }
+      ai.chat = r.chat_id; $('#aiList').value = r.chat_id; aiShow(r.chat_id);
+    } catch (err) { alert(err.message); $('#aiSend').disabled = false; }
+  };
+  if (!d.enabled) {
+    $('#aiBody').innerHTML = `<div class="ai-empty">AI 키가 서버에 없어 아직 쓸 수 없습니다. 관리자가 서버에 AI 키(TEAMHUB_ANTHROPIC_API_KEY)를 넣으면 쓸 수 있습니다.</div>`;
+    $('#aiSend').disabled = true; return;
+  }
+  aiShow(chatId ?? 0);
+}
+async function aiShow(chatId) {
+  clearTimeout(ai.timer); ai.chat = chatId;
+  const body = $('#aiBody'); if (!body) return;
+  if (!chatId) {
+    body.innerHTML = `<div class="ai-empty">TeamHub 자료(재고·거래명세서·입고예정·원가계산서·일계장·업무 등)를 말로 물어보세요. AI가 자료를 찾아 답합니다 (자료를 고치지는 않습니다).<br><br>
+      예시:<br>${['Vanillin 재고 로트별로 보여줘', '이번 달 거래처별 매출 순위', '다음 2주 안에 들어올 입고 예정 품목은?', '지난달 마진이 낮았던 판매 5건'].map(q => `• <a data-ex>${esc(q)}</a>`).join('<br>')}</div>`;
+    $$('[data-ex]', body).forEach(a => a.onclick = () => { $('#aiText').value = a.textContent; $('#aiText').focus(); });
+    $('#aiSend').disabled = false; return;
+  }
+  let d;
+  try { d = await api(`/api/ai/chats/${chatId}`); } catch (err) { body.innerHTML = `<div class="down">${esc(err.message)}</div>`; return; }
+  if (ai.chat !== chatId || !$('#aiBody')) return;
+  const atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 30;
+  body.innerHTML = d.display.map(m => m.role === 'user'
+    ? `<div class="ai-msg"><div class="ai-user">${esc(m.text)}</div></div>`
+    : `<div class="ai-msg"><div class="ai-bot">${m.error ? `<span class="down">${esc(m.text)}</span>` : mdLite(m.text)}
+        ${(m.queries || []).length ? `<details class="ai-q"><summary>찾아본 자료 ${m.queries.length}번</summary>${m.queries.map(q => `<div>• ${esc(q.purpose)}<pre>${esc(q.sql)}</pre></div>`).join('')}</details>` : ''}</div></div>`).join('')
+    + (d.status === 'running' ? `<div class="ai-msg ai-wait">⏳ ${esc(d.progress || '생각하는 중')}… (보통 10~60초)</div>` : '')
+    + (d.status === 'error' && d.error && !d.display.some(m => m.error) ? `<div class="ai-msg down">${esc(d.error)}</div>` : '');
+  if (atBottom || d.status === 'running') body.scrollTop = body.scrollHeight;
+  $('#aiSend').disabled = d.status === 'running';
+  if (d.status === 'running') ai.timer = setTimeout(() => aiShow(chatId), 2000);
+}
 </script>
 </body>
 </html>

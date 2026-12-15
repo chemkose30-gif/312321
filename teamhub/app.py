@@ -6114,12 +6114,20 @@ def cost_ignore(c) -> dict:
         return {}
 
 
+DOMESTIC_SUPPLIERS = ["내자", "휴켐", "가온", "오에스씨", "동보", "푸디언트", "제이더스", "이지켐"]   # 국내 매입처 — 수입 원가계산서 없음
+
+
 def cost_skip_sup(c) -> list:
-    """일계장 매입처에 이 말이 있으면 원가 대조 안 함 (국내 매입 등). 처음엔 '내자'."""
+    """일계장 매입처에 이 말이 있으면 원가 대조 안 함 (국내 매입 등)."""
     try:
-        return json.loads(get_setting(c, "cost_skip_sup", '["내자"]') or "[]")
+        words = json.loads(get_setting(c, "cost_skip_sup", json.dumps(DOMESTIC_SUPPLIERS, ensure_ascii=False)) or "[]")
     except ValueError:
-        return ["내자"]
+        words = list(DOMESTIC_SUPPLIERS)
+    if get_setting(c, "cost_skip_sup_v", "") != "2":   # 한 번: 전에 저장해 둔 목록에 국내 매입처를 더함
+        words = list(dict.fromkeys(words + DOMESTIC_SUPPLIERS))
+        set_setting(c, "cost_skip_sup", json.dumps(words, ensure_ascii=False))
+        set_setting(c, "cost_skip_sup_v", "2")
+    return words
 
 
 @app.put("/api/costs/skip-sup")
@@ -11337,6 +11345,121 @@ def customs_doc_file(src: str, sid: int, _: dict = Depends(current_user)):
     if not p.exists():
         raise HTTPException(404, "파일이 없습니다.")
     return Response(content=p.read_bytes(), media_type="application/pdf")
+
+# ---- 💬 AI 채팅: TeamHub 자료를 말로 물어보기 (AI 는 데이터베이스를 읽기만)
+import ai_chat
+
+AI_PROGRESS = {}    # 대화 id → 지금 하는 일 (화면 표시용)
+
+
+def _ai_table(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS ai_chats (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '',
+        messages TEXT NOT NULL DEFAULT '[]', display TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'done',
+        error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+
+
+def _ai_extra_tools(user: dict, can_cost: bool) -> dict:
+    """run_sql 말고 TeamHub 계산을 그대로 쓰는 도구 — 원가 체크처럼 규칙이 복잡한 것."""
+    if not can_cost:
+        return {}
+    return {"cost_trace": {
+        "def": {"name": "cost_trace",
+                "description": "일계장(또는 판매) 한 줄에 대해 TeamHub 원가 체크가 원가계산서를 어떻게 찾는지(못 찾는 이유 포함) 단계별로 보여줍니다. "
+                               "'왜 원가계산서를 못 찾아?' 같은 질문에 쓰세요.",
+                "input_schema": {"type": "object", "properties": {
+                    "item": {"type": "string", "description": "품목 (일계장에 적힌 그대로)"},
+                    "date": {"type": "string", "description": "판매일 YYYY-MM-DD"},
+                    "supplier": {"type": "string", "description": "일계장 매입처 칸 그대로 (예: 'ZJC 260807')"},
+                    "purpose": {"type": "string", "description": "무엇을 알아보려는지 한 줄"}},
+                    "required": ["item", "date", "supplier", "purpose"], "additionalProperties": False}, "strict": True},
+        "run": lambda inp: costs_why(item=inp.get("item", ""), date=inp.get("date", ""), supplier=inp.get("supplier", ""), user=user)}}
+
+
+@app.get("/api/ai/chats")
+def ai_chats(user: dict = Depends(current_user)):
+    with db() as c:
+        _ai_table(c)
+        rows = [dict(r) for r in c.execute("SELECT id, title, status, updated_at FROM ai_chats WHERE user_id = ? ORDER BY updated_at DESC LIMIT 50",
+                                          (user["id"],))]
+    return {"enabled": ai_mail.enabled(), "chats": rows}
+
+
+@app.get("/api/ai/chats/{cid}")
+def ai_chat_get(cid: int, user: dict = Depends(current_user)):
+    with db() as c:
+        _ai_table(c)
+        r = c.execute("SELECT * FROM ai_chats WHERE id = ? AND user_id = ?", (cid, user["id"])).fetchone()
+    if not r:
+        raise HTTPException(404, "대화가 없습니다.")
+    status, err = r["status"], r["error"]
+    if status == "running" and cid not in ai_chat._RUNNING:   # 서버가 다시 시작되면서 멈춘 것
+        status, err = "error", "서버가 다시 시작되어 답을 만들다 멈췄습니다. 다시 물어봐 주세요."
+    return {"id": r["id"], "title": r["title"], "status": status, "error": err, "display": json.loads(r["display"]),
+            "progress": AI_PROGRESS.get(cid, "") if status == "running" else ""}
+
+
+@app.delete("/api/ai/chats/{cid}")
+def ai_chat_delete(cid: int, user: dict = Depends(current_user)):
+    with db() as c:
+        _ai_table(c)
+        c.execute("DELETE FROM ai_chats WHERE id = ? AND user_id = ? AND status != 'running'", (cid, user["id"]))
+    return {"ok": True}
+
+
+@app.post("/api/ai/chat")
+def ai_chat_ask(body: dict, user: dict = Depends(current_user)):
+    """{chat_id?, text} → 뒤에서 답을 만들기 시작하고 대화 id 를 돌려줌 (화면은 GET 으로 상태를 물어봄)."""
+    text = str(body.get("text") or "").strip()[:4000]
+    if not text:
+        raise HTTPException(400, "질문을 적어 주세요.")
+    if not ai_mail.enabled():
+        raise HTTPException(400, "AI 키가 없어 쓸 수 없습니다. 관리자가 서버에 AI 키를 넣어야 합니다.")
+    cid = int(body.get("chat_id") or 0)
+    with db() as c:
+        _ai_table(c)
+        can_cost = can_see_cost(c, user)
+        if cid:
+            r = c.execute("SELECT * FROM ai_chats WHERE id = ? AND user_id = ?", (cid, user["id"])).fetchone()
+            if not r:
+                raise HTTPException(404, "대화가 없습니다.")
+            if r["status"] == "running" and cid in ai_chat._RUNNING:
+                raise HTTPException(409, "앞 질문에 아직 답하는 중입니다.")
+            display = json.loads(r["display"])
+        else:
+            cid = c.execute("INSERT INTO ai_chats (user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                            (user["id"], text[:60], now(), now())).lastrowid
+            display = []
+        display.append({"role": "user", "text": text, "at": now()})
+        c.execute("UPDATE ai_chats SET display = ?, status = 'running', error = '', updated_at = ? WHERE id = ?",
+                  (json.dumps(display, ensure_ascii=False), now(), cid))
+
+    def work():
+        AI_PROGRESS[cid] = "생각하는 중"
+        try:
+            with db() as c:
+                hist = json.loads(c.execute("SELECT messages FROM ai_chats WHERE id = ?", (cid,)).fetchone()[0])
+            msgs, final, used = ai_chat.answer(DB_PATH, hist, text, user, can_cost, _ai_extra_tools(user, can_cost),
+                                               progress=lambda p: AI_PROGRESS.__setitem__(cid, p))
+            with db() as c:
+                d = json.loads(c.execute("SELECT display FROM ai_chats WHERE id = ?", (cid,)).fetchone()[0])
+                d.append({"role": "assistant", "text": final, "queries": [{"purpose": a, "sql": b} for a, b in used], "at": now()})
+                c.execute("UPDATE ai_chats SET messages = ?, display = ?, status = 'done', updated_at = ? WHERE id = ?",
+                          (json.dumps(msgs, ensure_ascii=False, default=str), json.dumps(d, ensure_ascii=False), now(), cid))
+        except Exception as e:
+            print(f"[ai-chat] {cid}: {e}", flush=True)
+            with db() as c:
+                d = json.loads(c.execute("SELECT display FROM ai_chats WHERE id = ?", (cid,)).fetchone()[0])
+                d.append({"role": "assistant", "text": f"⚠ 답을 만들지 못했습니다: {str(e)[:300]}", "error": True, "at": now()})
+                c.execute("UPDATE ai_chats SET display = ?, status = 'error', error = ?, updated_at = ? WHERE id = ?",
+                          (json.dumps(d, ensure_ascii=False), str(e)[:500], now(), cid))
+        finally:
+            AI_PROGRESS.pop(cid, None)
+
+    if not ai_chat.start(cid, work):
+        raise HTTPException(409, "앞 질문에 아직 답하는 중입니다.")
+    return {"chat_id": cid}
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8100")),
