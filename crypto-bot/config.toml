@@ -25,3 +25,21 @@ hard_stop_equity = 250.0      # 잔고가 이 금액 이하로 떨어지면 전�
 [backtest]
 start_year = 2020
 slippage = 0.0005
+
+# ───────────── 단기 공격형 스프린트 봇 (bot/sprint.py) ─────────────
+# 0원이 되어도 괜찮은 금액만! 안전형 봇과 다른 서브계정 사용.
+[sprint]
+exchange = "binanceusdm"      # ccxt USDT-M 선물 거래소 id (bybit, okx 등도 가능)
+mode = "paper"
+symbol = "BTC/USDT:USDT"
+backtest_symbol = "BTCUSDT"
+stake = 100.0                 # 도전 금액
+leverage = 10
+stop_pct = 0.04               # 진입가 대비 4% 역행하면 손절 (10배 → 잔고 -40%)
+target_multiple = 2.0         # 잔고 2배(200불) 도달 시 익절 후 종료 (README 확률표 참고)
+floor = 0.3                   # 잔고가 30불 아래로 → 종료 (남은 돈은 지킴)
+deadline_days = 15
+fee_rate = 0.0005
+slippage = 0.0005
+funding_per_8h = 0.0001
+check_seconds = 300           # 5분마다 잔고/목표/바닥 확인
