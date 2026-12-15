@@ -47,6 +47,7 @@ async def lifespan(_app):
     threading.Thread(target=settle_kind_fill, daemon=True).start()
     threading.Thread(target=cost_supplier_fix, daemon=True).start()
     threading.Thread(target=cost_date_fix, daemon=True).start()
+    threading.Thread(target=cost_bad_reset, daemon=True).start()
     try:
         with db() as c:
             merge_auto_bl_shipments(c)       # 예전에 따로 생긴 B/L 자동 등록 건 정리
@@ -4798,6 +4799,19 @@ def cost_date_fix():
         print(f"[cost] 통관일 바로잡기 실패: {e}", flush=True)
 
 
+def cost_bad_reset():
+    try:
+        with db() as c:
+            if get_setting(c, "cost_bad_reset_v", "") == "1":
+                return
+            n = len(json.loads(get_setting(c, "cost_bad_files", "{}") or "{}"))
+            set_setting(c, "cost_bad_files", "{}")
+            set_setting(c, "cost_bad_reset_v", "1")
+        print(f"[cost] 전에 못 읽은 원가계산서 {n}개를 다음 폴더 올리기 때 다시 읽게 함", flush=True)
+    except Exception as e:
+        print(f"[cost] 못 읽은 목록 비우기 실패: {e}", flush=True)
+
+
 def cost_supplier_fix():
     try:
         with db() as c:
@@ -6183,6 +6197,19 @@ def _cost_cands_raw(idx: dict, item: str) -> list:
     key = _item_key(item_base(item))
     if idx.get(key):
         return idx[key]
+    if not _CODE_TOKEN.search(item or ""):
+        # 원가계산서에는 제품코드가 붙어 있는 경우 ('MAYOL 957230', '957230 MAYOL') — 판매 품목에 코드가 없으면 코드를 떼고 비교
+        cc = _cc(idx)
+        if "nocode" not in cc:
+            nc = {}
+            for k0, rows0 in idx.items():
+                for x0 in rows0:
+                    k2 = _item_key(_CODE_TOKEN.sub(" ", item_base(x0["item"])))
+                    if k2 and k2 != k0 and len(k2) >= 3:
+                        nc.setdefault(k2, []).append(x0)
+            cc["nocode"] = nc
+        if cc["nocode"].get(key):
+            return sorted(cc["nocode"][key], key=lambda x: (x["customs_date"] or "", x["id"]))
     if len(key) < 4:
         return []
     codes = {m.lower() for m in _CODE_TOKEN.findall(item or "")}
