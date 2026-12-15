@@ -11423,6 +11423,8 @@ def _ai_table(c):
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '',
         messages TEXT NOT NULL DEFAULT '[]', display TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'done',
         error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+    if "prefix" not in {r[1] for r in c.execute("PRAGMA table_info(ai_chats)")}:
+        c.execute("ALTER TABLE ai_chats ADD COLUMN prefix TEXT NOT NULL DEFAULT ''")   # 대화마다 처음 만든 시스템 글·도구
 
 
 def _ai_extra_tools(user: dict, can_cost: bool) -> dict:
@@ -11509,10 +11511,15 @@ def ai_chat_ask(body: dict, user: dict = Depends(current_user)):
             AI_PROGRESS[cid] = {"status": status if status is not None else cur.get("status", ""),
                                 "text": text if text is not None else cur.get("text", "")}
         try:
+            extra = _ai_extra_tools(user, can_cost)
             with db() as c:
-                hist = json.loads(c.execute("SELECT messages FROM ai_chats WHERE id = ?", (cid,)).fetchone()[0])
-            msgs, final, used = ai_chat.answer(DB_PATH, hist, text, user, can_cost, _ai_extra_tools(user, can_cost),
-                                               progress=prog)
+                row = c.execute("SELECT messages, prefix FROM ai_chats WHERE id = ?", (cid,)).fetchone()
+                hist = json.loads(row[0])
+                prefix = json.loads(row[1]) if row[1] else None
+                if not prefix:      # 이 대화의 첫 질문 (또는 예전 대화) → 지금 것으로 정해 두고 계속 씀
+                    prefix = ai_chat.make_prefix(DB_PATH, user, can_cost, extra)
+                    c.execute("UPDATE ai_chats SET prefix = ? WHERE id = ?", (json.dumps(prefix, ensure_ascii=False), cid))
+            msgs, final, used = ai_chat.answer(DB_PATH, hist, text, user, can_cost, extra, progress=prog, prefix=prefix)
             with db() as c:
                 d = json.loads(c.execute("SELECT display FROM ai_chats WHERE id = ?", (cid,)).fetchone()[0])
                 d.append({"role": "assistant", "text": final, "queries": [{"purpose": a, "sql": b} for a, b in used], "at": now()})

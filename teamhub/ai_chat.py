@@ -200,17 +200,30 @@ def _dump(blocks) -> list:
     return [b.model_dump(exclude_none=True) if hasattr(b, "model_dump") else b for b in blocks]
 
 
-def answer(db_path: str, history: list, question: str, user: dict, can_cost: bool, extra_tools: dict = None, progress=None):
-    """질문 하나에 답함. history = 이전 API 메시지들(그대로). → (새 history, 답 글, 쓴 조회 [(목적, sql)])."""
+def make_prefix(db_path: str, user: dict, can_cost: bool, extra_tools: dict = None) -> dict:
+    """대화를 시작할 때 한 번 만들어 저장하는 시스템 글·도구 목록. 대화 중간에 바뀌면(업데이트, 표 추가 등)
+    AI 가 앞에서 한 생각을 다시 쓸 수 없어 오류가 나므로, 같은 대화에서는 처음 것을 그대로 씀."""
+    return {"system": SYSTEM + "\n\n" + schema_text(db_path, user, can_cost),
+            "tools": TOOLS + [t["def"] for t in (extra_tools or {}).values()]}
+
+
+def answer(db_path: str, history: list, question: str, user: dict, can_cost: bool, extra_tools: dict = None, progress=None,
+           prefix: dict = None):
+    """질문 하나에 답함. history = 이전 API 메시지들(그대로), prefix = 이 대화의 시스템 글·도구(처음 만든 것).
+    → (새 history, 답 글, 쓴 조회 [(목적, sql)])."""
     extra_tools = extra_tools or {}
-    system = [{"type": "text", "text": SYSTEM + "\n\n" + schema_text(db_path, user, can_cost), "cache_control": {"type": "ephemeral"}}]
-    tools = TOOLS + [t["def"] for t in extra_tools.values()]
+    prefix = prefix or make_prefix(db_path, user, can_cost, extra_tools)
+    system = [{"type": "text", "text": prefix["system"], "cache_control": {"type": "ephemeral"}}]
+    tools = prefix["tools"]
     msgs = list(history) + [{"role": "user", "content": f"(오늘: {datetime.now():%Y-%m-%d %a})\n{question}"}]
     used = []
     resp = None
     for _ in range(MAX_ROUNDS):
         # 스트리밍: 답 글자가 나오는 대로 화면에 보여 줌 (다 끝날 때까지 기다리지 않게)
-        kw = dict(model=ai_mail.MODEL, max_tokens=16000, betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+        kw = dict(model=ai_mail.MODEL, max_tokens=16000,
+                  betas=["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"], fallbacks="default",
+                  # 예전 대화의 생각 블록이 지금 대화와 안 맞으면(업데이트 전에 시작한 대화 등) 오류 대신 그 블록만 빼고 계속
+                  thinking={"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
                   system=system, tools=tools, output_config={"effort": EFFORT}, messages=msgs,
                   cache_control={"type": "ephemeral"})     # 대화가 길어져도 앞부분은 캐시에서 읽어 빨리 시작
         try:
