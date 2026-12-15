@@ -266,7 +266,10 @@ td.money{text-align:right;font-variant-numeric:tabular-nums}
 #aiPanel textarea{flex:1;resize:none;height:44px;max-height:140px;font:inherit;font-size:14px}
 #aiPanel .ai-empty{color:var(--muted);font-size:13px;line-height:1.7}
 #aiPanel .ai-empty a{cursor:pointer}
-@media (max-width:600px){#aiPanel{right:8px;left:8px;width:auto;bottom:80px;height:calc(100vh - 100px)}#aiFab{right:14px;bottom:14px}}
+#aiPanel.ai-big{width:min(1100px,calc(100vw - 40px));height:calc(100vh - 110px)}
+#aiPanel.ai-big .ai-bot{font-size:15px}
+#aiPanel.ai-big .ai-bot table{font-size:14px}
+@media (max-width:600px){#aiPanel,#aiPanel.ai-big{right:8px;left:8px;width:auto;bottom:80px;height:calc(100vh - 100px)}#aiFab{right:14px;bottom:14px}#aiBig{display:none}}
 </style>
 </head>
 <body>
@@ -5253,11 +5256,15 @@ async function aiOpen(chatId) {
   ai.open = true; $('#aiPanel')?.remove();
   document.body.insertAdjacentHTML('beforeend', `<div id="aiPanel">
     <div class="ai-head">💬 AI <select id="aiList"><option value="0">＋ 새 대화</option></select>
-      <button class="btn sm" id="aiDel" title="이 대화 지우기">🗑</button><button class="btn sm" id="aiX">✕</button></div>
+      <button class="btn sm" id="aiBig" title="창 크게 / 작게">⤢</button><button class="btn sm" id="aiDel" title="이 대화 지우기">🗑</button><button class="btn sm" id="aiX">✕</button></div>
     <div class="ai-body" id="aiBody"></div>
     <form id="aiForm"><textarea id="aiText" placeholder="예: Vanillin 재고 얼마나 있어? / 이번 달 서울향료 매출은? / 다음 주 입고 예정 품목은?"></textarea>
       <button class="btn primary" id="aiSend">보내기</button></form></div>`);
   $('#aiX').onclick = aiClose;
+  const big = on => { $('#aiPanel').classList.toggle('ai-big', on); $('#aiBig').textContent = on ? '⤡' : '⤢'; try { localStorage.setItem('th_ai_big', on ? '1' : ''); } catch {} };
+  let bigOn = false; try { bigOn = localStorage.getItem('th_ai_big') === '1'; } catch {}
+  big(bigOn);
+  $('#aiBig').onclick = () => big(!$('#aiPanel').classList.contains('ai-big'));
   const d = await api('/api/ai/chats').catch(() => ({enabled: false, chats: []}));
   $('#aiList').insertAdjacentHTML('beforeend', d.chats.map(c => `<option value="${c.id}">${esc(c.title)} · ${esc(c.updated_at.slice(5, 16))}</option>`).join(''));
   $('#aiList').onchange = e => aiShow(+e.target.value);
@@ -5302,11 +5309,12 @@ async function aiShow(chatId) {
     ? `<div class="ai-msg"><div class="ai-user">${esc(m.text)}</div></div>`
     : `<div class="ai-msg"><div class="ai-bot">${m.error ? `<span class="down">${esc(m.text)}</span>` : mdLite(m.text)}
         ${(m.queries || []).length ? `<details class="ai-q"><summary>찾아본 자료 ${m.queries.length}번</summary>${m.queries.map(q => `<div>• ${esc(q.purpose)}<pre>${esc(q.sql)}</pre></div>`).join('')}</details>` : ''}</div></div>`).join('')
-    + (d.status === 'running' ? `<div class="ai-msg ai-wait">⏳ ${esc(d.progress || '생각하는 중')}… (보통 10~60초)</div>` : '')
+    + (d.status === 'running' ? (d.partial ? `<div class="ai-msg"><div class="ai-bot">${mdLite(d.partial)}<span class="ai-wait"> ▍</span></div></div>`
+        : `<div class="ai-msg ai-wait">⏳ ${esc(d.progress || '생각하는 중')}…</div>`) : '')
     + (d.status === 'error' && d.error && !d.display.some(m => m.error) ? `<div class="ai-msg down">${esc(d.error)}</div>` : '');
   if (atBottom || d.status === 'running') body.scrollTop = body.scrollHeight;
   $('#aiSend').disabled = d.status === 'running';
-  if (d.status === 'running') ai.timer = setTimeout(() => aiShow(chatId), 2000);
+  if (d.status === 'running') ai.timer = setTimeout(() => aiShow(chatId), 700);
 }
 </script>
 </body>

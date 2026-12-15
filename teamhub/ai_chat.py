@@ -5,6 +5,7 @@
 - 답이 오래 걸릴 수 있어(수십 초) 뒤에서 돌리고 화면은 몇 초마다 상태를 물어봄.
 """
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -14,6 +15,7 @@ from datetime import datetime
 import ai_mail
 
 MAX_ROUNDS = 15          # 한 질문에 도구를 부르는 최대 횟수
+EFFORT = os.getenv("TEAMHUB_AI_CHAT_EFFORT", "low")   # 채팅은 빠르게 (low/medium/high) — 답이 부족하면 medium 으로
 MAX_ROWS = 200
 CELL_MAX = 400
 RESULT_MAX = 30000       # 도구 결과 글자 수 (너무 길면 자름 — AI 에게 잘렸다고 알림)
@@ -70,6 +72,7 @@ SYSTEM = """당신은 TeamHub 의 업무 도우미입니다. TeamHub 는 향료�
 일하는 방법:
 - 숫자나 사실은 반드시 run_sql 로 조회한 결과로 답하세요. 조회하지 않은 숫자를 지어내지 마세요. 찾을 수 없으면 없다고 말하세요.
 - 품목·거래처 이름은 표기가 제각각입니다(대소문자, 띄어쓰기, '(25kg *4)' 같은 포장 표시, 제품코드). 처음엔 LIKE '%핵심단어%' 로 넓게 찾고 좁히세요.
+- 빨리 답하는 게 중요합니다. 필요한 조회는 한 번에 여러 개(동시에) 부르고, 한두 번 조회로 답할 수 있으면 바로 답하세요.
 - 날짜는 'YYYY-MM-DD' 글자입니다. 일계장 매입처나 이카운트 통관일자 칸의 'ZJC 260807' 같은 6자리는 통관일(YYMMDD)입니다.
 - 조회는 읽기만 됩니다. 자료를 고쳐 달라고 하면 TeamHub 어느 화면에서 하면 되는지 알려 주세요.
 - 볼 권한이 없는 표나 칸은 조회가 안 되거나 빈칸으로 나옵니다. 그런 자료는 관리자에게 물어보라고 하세요.
@@ -206,16 +209,25 @@ def answer(db_path: str, history: list, question: str, user: dict, can_cost: boo
     used = []
     resp = None
     for _ in range(MAX_ROUNDS):
-        resp = _client().beta.messages.create(
-            model=ai_mail.MODEL,
-            max_tokens=16000,
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            system=system,
-            tools=tools,
-            output_config={"effort": "medium"},
-            messages=msgs,
-        )
+        # 스트리밍: 답 글자가 나오는 대로 화면에 보여 줌 (다 끝날 때까지 기다리지 않게)
+        kw = dict(model=ai_mail.MODEL, max_tokens=16000, betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+                  system=system, tools=tools, output_config={"effort": EFFORT}, messages=msgs,
+                  cache_control={"type": "ephemeral"})     # 대화가 길어져도 앞부분은 캐시에서 읽어 빨리 시작
+        try:
+            mgr = _client().beta.messages.stream(**kw)
+        except TypeError:          # 서버의 anthropic 패키지가 옛 버전이면 이 옵션이 없음
+            kw.pop("cache_control")
+            mgr = _client().beta.messages.stream(**kw)
+        with mgr as st:
+            partial = ""
+            for ev in st:
+                if ev.type == "text":
+                    partial += ev.text
+                    if progress:
+                        progress(None, partial)
+                elif ev.type == "content_block_start" and getattr(ev.content_block, "type", "") == "tool_use" and progress:
+                    progress("자료를 찾는 중", None)
+            resp = st.get_final_message()
         msgs.append({"role": "assistant", "content": _dump(resp.content)})
         if resp.stop_reason == "pause_turn":
             continue
@@ -229,7 +241,7 @@ def answer(db_path: str, history: list, question: str, user: dict, can_cost: boo
             if b.name == "run_sql":
                 used.append((inp.get("purpose", ""), inp.get("sql", "")))
                 if progress:
-                    progress(inp.get("purpose") or "자료 조회 중")
+                    progress(inp.get("purpose") or "자료 조회 중", "")
                 r = run_sql(db_path, inp.get("sql", ""), user, can_cost)
             elif b.name in extra_tools:
                 used.append((inp.get("purpose", "") or b.name, json.dumps(inp, ensure_ascii=False)))

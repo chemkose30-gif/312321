@@ -11462,7 +11462,8 @@ def ai_chat_get(cid: int, user: dict = Depends(current_user)):
     if status == "running" and cid not in ai_chat._RUNNING:   # 서버가 다시 시작되면서 멈춘 것
         status, err = "error", "서버가 다시 시작되어 답을 만들다 멈췄습니다. 다시 물어봐 주세요."
     return {"id": r["id"], "title": r["title"], "status": status, "error": err, "display": json.loads(r["display"]),
-            "progress": AI_PROGRESS.get(cid, "") if status == "running" else ""}
+            "progress": (AI_PROGRESS.get(cid) or {}).get("status", "") if status == "running" else "",
+            "partial": (AI_PROGRESS.get(cid) or {}).get("text", "") if status == "running" else ""}
 
 
 @app.delete("/api/ai/chats/{cid}")
@@ -11501,12 +11502,17 @@ def ai_chat_ask(body: dict, user: dict = Depends(current_user)):
                   (json.dumps(display, ensure_ascii=False), now(), cid))
 
     def work():
-        AI_PROGRESS[cid] = "생각하는 중"
+        AI_PROGRESS[cid] = {"status": "생각하는 중", "text": ""}
+
+        def prog(status, text):
+            cur = AI_PROGRESS.get(cid) or {}
+            AI_PROGRESS[cid] = {"status": status if status is not None else cur.get("status", ""),
+                                "text": text if text is not None else cur.get("text", "")}
         try:
             with db() as c:
                 hist = json.loads(c.execute("SELECT messages FROM ai_chats WHERE id = ?", (cid,)).fetchone()[0])
             msgs, final, used = ai_chat.answer(DB_PATH, hist, text, user, can_cost, _ai_extra_tools(user, can_cost),
-                                               progress=lambda p: AI_PROGRESS.__setitem__(cid, p))
+                                               progress=prog)
             with db() as c:
                 d = json.loads(c.execute("SELECT display FROM ai_chats WHERE id = ?", (cid,)).fetchone()[0])
                 d.append({"role": "assistant", "text": final, "queries": [{"purpose": a, "sql": b} for a, b in used], "at": now()})
