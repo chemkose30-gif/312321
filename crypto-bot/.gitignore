@@ -1,0 +1,6 @@
+data/
+state/
+logs/
+bot.log
+__pycache__/
+.env

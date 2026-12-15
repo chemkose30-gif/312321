@@ -1,0 +1,27 @@
+# ───────────── 코인 자동매매 설정 ─────────────
+
+[trading]
+exchange = "binance"          # ccxt 거래소 id (binance, bybit, okx, kraken ...)
+mode = "paper"                # "paper" = 가상매매, "live" = 실제 주문 (반드시 페이퍼로 먼저 검증!)
+symbols = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT"]
+quote = "USDT"
+timeframe = "4h"
+starting_capital = 500.0      # 페이퍼/백테스트 시작 금액 (USD)
+fee_rate = 0.001              # 거래 수수료 0.1%
+rebalance_band = 0.05         # 목표 비중과 5%p 이상 차이날 때만 리밸런싱 (수수료 절약)
+min_order_usd = 10.0          # 거래소 최소 주문금액 근처
+
+[strategy]
+target_vol = 0.6
+vol_lookback = 180
+max_weight = 0.35
+ema_pairs = [[20, 80], [50, 200], [100, 400]]
+
+[risk]
+max_drawdown = 0.35           # 최고점 대비 -35% 이면 전량 매도 후 cooldown 동안 현금 대기
+cooldown_bars = 180           # 대기 기간 (4h × 180 = 30일)
+hard_stop_equity = 250.0      # 잔고가 이 금액 이하로 떨어지면 전량 매도하고 영구 중단 (원금 500 중 절반 보호)
+
+[backtest]
+start_year = 2020
+slippage = 0.0005
