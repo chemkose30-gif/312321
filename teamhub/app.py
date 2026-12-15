@@ -4341,7 +4341,8 @@ async def settlements_upload(file: UploadFile = File(...), user: dict = Depends(
 
 
 def _item_key(x: str) -> str:
-    return re.sub(r"[^a-z0-9가-힣]", "", (x or "").lower())
+    import unicodedata   # NFD 한글(맥·NAS)은 '가-힣' 에 안 걸려 글자가 다 빠짐 → NFC 로
+    return re.sub(r"[^a-z0-9가-힣]", "", unicodedata.normalize("NFC", x or "").lower())
 
 
 def _item_same(a: str, b: str) -> bool:
@@ -5089,6 +5090,8 @@ def _sup_same(a, b) -> bool:
     import difflib
     if not a or not b:
         return False
+    import unicodedata
+    a, b = unicodedata.normalize("NFC", str(a)), unicodedata.normalize("NFC", str(b))
     la, lb = re.sub(r"[^a-z가-힣]", "", str(a).lower()), re.sub(r"[^a-z가-힣]", "", str(b).lower())
     ca, cb = _sup_core(a), _sup_core(b)
     for x, y in ((la, lb), (ca, cb), (ca, lb), (la, cb)):
@@ -6114,6 +6117,12 @@ def cost_ignore(c) -> dict:
         return {}
 
 
+def _nfc_key(t) -> str:
+    """'가온 내자' / 맥·NAS 에서 온 NFD 한글 → 같은 글자로 (소문자, 띄어쓰기 없음)."""
+    import unicodedata
+    return re.sub(r"\s+", "", unicodedata.normalize("NFC", str(t or ""))).lower()
+
+
 DOMESTIC_SUPPLIERS = ["내자", "휴켐", "가온", "오에스씨", "동보", "푸디언트", "제이더스", "이지켐"]   # 국내 매입처 — 수입 원가계산서 없음
 
 
@@ -6500,6 +6509,7 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         led = [dict(r) for r in c.execute("SELECT * FROM ledger WHERE year = ? ORDER BY date, src_row", (year,))]
         ignore = cost_ignore(c)
         skip_sup = cost_skip_sup(c)
+        skip_keys = [_nfc_key(w) for w in skip_sup]
         links = cost_line_links(c)
         # 이카운트 판매(거래명세서)에 적힌 통관일자 — 일계장 매입처 칸에 날짜가 없을 때 씀. (날짜, 거래처, 품목) → 통관일자 칸
         ec_lot, ec_n, ec_has = {}, 0, 0
@@ -6519,7 +6529,7 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
     for r in led:
         if skip(r):
             continue
-        if any(w and w.lower() in (r["supplier"] or "").lower() for w in skip_sup):
+        if any(w and w in _nfc_key(r["supplier"]) for w in skip_keys):   # 띄어쓰기·한글 조합 방식(NFD) 차이는 무시
             n_domestic += 1       # 매입처에 '내자' 같은 말 — 국내 매입은 원가계산서가 아니라 매입 거래명세서
             continue
         if _item_key(item_base(r["item"])) in ignore:
