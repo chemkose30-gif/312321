@@ -46,6 +46,7 @@ async def lifespan(_app):
     threading.Thread(target=settle_auto_refee, daemon=True).start()
     threading.Thread(target=settle_kind_fill, daemon=True).start()
     threading.Thread(target=cost_supplier_fix, daemon=True).start()
+    threading.Thread(target=cost_date_fix, daemon=True).start()
     try:
         with db() as c:
             merge_auto_bl_shipments(c)       # 예전에 따로 생긴 B/L 자동 등록 건 정리
@@ -3772,6 +3773,16 @@ def cost_file_supplier(filename: str) -> str:
     return ""
 
 
+def cost_file_date(filename: str) -> str:
+    """파일 이름의 날짜 '…-2026.08.07 …' / '…-2026-08-07…' → '2026-08-07' (없거나 틀리면 '')."""
+    base = (filename or "").replace("\\", "/").split("/")[-1]
+    for m in re.finditer(r"(20\d{2})[.\-](\d{1,2})[.\-](\d{1,2})", base):
+        d = f"{m[1]}-{int(m[2]):02d}-{int(m[3]):02d}"
+        if _valid_date(d):
+            return d
+    return ""
+
+
 def parse_cost_sheet(filename: str, data: bytes) -> dict:
     """원가계산서: 회사(맨 위), 공급사('귀사에 납품한 ○○社'), 송금일·환율, 통관일, 품목별 수량·단가·수입단가(단가+통관금액 원/kg)."""
     rows = [[str(v or "").strip() for v in r] for r in _xls_rows(filename, data)]
@@ -3864,6 +3875,8 @@ async def costs_upload(file: UploadFile = File(...), user: dict = Depends(upload
     if not items:
         bad(f"{filename}: 원가계산서 표(품목·수량·수입단가)를 찾지 못했습니다.")
     cs["supplier"] = cost_file_supplier(filename) or cs["supplier"]   # 파일 이름의 공급사가 먼저
+    if not _valid_date(cs["customs_date"]):   # '2021년 00월 00일' 처럼 안 채운 통관일 → 파일 이름의 날짜
+        cs["customs_date"] = cost_file_date(filename)
     if cs["company"] and data[:4] == b"\xd0\xcf\x11\xe0":    # 회사별 원가계산서 양식(틀)으로 보관 — 가장 최근 통관 건
         LEDGER_TPL_DIR.mkdir(parents=True, exist_ok=True)
         tp, meta_p = LEDGER_TPL_DIR / f"cost_{cs['company']}.xls", LEDGER_TPL_DIR / f"cost_{cs['company']}.date"
@@ -4755,6 +4768,23 @@ def settle_auto_run():
                                        " — 송금환율 확인 필요 (이익분석 → 원가계산서)")
     finally:
         SETTLE_LOCK.release()
+
+
+def cost_date_fix():
+    """한 번: 통관일이 '2021-00-00' 처럼 잘못 읽힌 원가계산서 → 파일 이름의 날짜 (없으면 빈칸)."""
+    try:
+        with db() as c:
+            if get_setting(c, "cost_date_fix_v", "") == "1":
+                return
+            n = 0
+            for fn, cd in c.execute("SELECT DISTINCT filename, customs_date FROM cost_sheets").fetchall():
+                if cd and not _valid_date(cd):
+                    c.execute("UPDATE cost_sheets SET customs_date = ? WHERE filename = ?", (cost_file_date(fn), fn))
+                    n += 1
+            set_setting(c, "cost_date_fix_v", "1")
+        print(f"[cost] 통관일이 잘못 읽힌 원가계산서 {n}개를 파일 이름 날짜로 바로잡음", flush=True)
+    except Exception as e:
+        print(f"[cost] 통관일 바로잡기 실패: {e}", flush=True)
 
 
 def cost_supplier_fix():
@@ -6219,6 +6249,16 @@ def _cost_by_sale_raw(idx: dict, item: str, sale_date: str, words: list) -> Opti
     return {**best[1], "exact": False, "name_guess": True} if best else None
 
 
+@functools.lru_cache(maxsize=20000)
+def _valid_date(d) -> bool:
+    """'2026-08-07' 처럼 실제 있는 날짜인지 ('2021-00-00' 같은 잘못 읽힌 통관일은 False)."""
+    try:
+        datetime.strptime(d or "", "%Y-%m-%d")
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optional[dict]:
     """판매 줄 → 원가계산서 줄. hint(이카운트 통관일자 'Hocheng 260102' / 일계장 매입처 'LYS 260915')에 날짜가 있으면
     그 날짜 ±COST_DATE_TOL일 안의 원가계산서만 (없으면 못 붙임 — 다른 통관 건에 잘못 붙지 않게).
@@ -6241,7 +6281,7 @@ def cost_lookup(idx: dict, item: str, sale_date: str, hint: str = "") -> Optiona
             cd = None
         if cd:
             near = sorted((abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days), i, x)
-                          for i, x in enumerate(cand) if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "") and sup_ok(x))
+                          for i, x in enumerate(cand) if _valid_date(x["customs_date"]) and sup_ok(x))
             if near and near[0][0] <= (COST_DATE_TOL_SUP if words else COST_DATE_TOL):
                 return {**near[0][2], **tag, "exact": near[0][0] == 0 and not guess, "gap": near[0][0]}
             # 매입처 칸 날짜와 맞는 통관 건이 없음 → 판매일 근처 통관 건 (추정). 공급사 이름이 원가계산서와 달라도(guess) 같은 품목이면
@@ -6305,7 +6345,7 @@ def cost_miss_reason(idx: dict, item: str, sale_date: str, hint: str = "") -> st
         d = f"20{m[1]}-{m[2]}-{m[3]}"
         try:
             cd = datetime.strptime(d, "%Y-%m-%d")
-            dated = [x for x in cand if re.match(r"\d{4}-\d{2}-\d{2}$", x["customs_date"] or "")]
+            dated = [x for x in cand if _valid_date(x["customs_date"])]
             if dated:
                 x = min(dated, key=lambda x: abs((datetime.strptime(x["customs_date"], "%Y-%m-%d") - cd).days))
                 hw = [w for w in re.sub(r"\(.*?\)|재고|제품|서류|내자|ERC|이알씨|켐코스|OEM|[-_/]|\d+", " ", hint or "", flags=re.I).split() if len(w) >= 2]
