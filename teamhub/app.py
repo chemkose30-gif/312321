@@ -4989,6 +4989,7 @@ def _sup_core(v) -> str:
     return "".join(core or toks)
 
 
+@functools.lru_cache(maxsize=300000)
 def _sup_same(a, b) -> bool:
     """같은 거래처인지 (Crecle = Nanjing Crecle, Jhchem = Jhechem = J&H CHEMICAL, Fuzhou Farwell = Farwell)."""
     import difflib
@@ -6169,6 +6170,16 @@ def _cost_by_sale(idx: dict, item: str, sale_date: str, hint: str) -> Optional[d
     words = _sup_alias_words(words)
     if not words or not sale_date:
         return None
+    memo = _cc(idx).setdefault("by_sale", {})
+    mk = (_item_key(item_base(item)), sale_date, tuple(words))
+    if mk not in memo:
+        memo[mk] = _cost_by_sale_raw(idx, item, sale_date, words)
+    return memo[mk]
+
+
+def _cost_by_sale_raw(idx: dict, item: str, sale_date: str, words: list) -> Optional[dict]:
+    import difflib
+    rmemo = _cc(idx).setdefault("ratio", {})
     try:
         sd = datetime.strptime(sale_date, "%Y-%m-%d")
     except ValueError:
@@ -6181,15 +6192,26 @@ def _cost_by_sale(idx: dict, item: str, sale_date: str, hint: str) -> Optional[d
     core = lambda n: _item_key(" ".join(t for t in re.findall(r"[a-z0-9가-힣]+", item_base(n).lower()) if t not in common))
     key = core(item) or key      # 'acid' 같은 흔한 말은 빼고 비교 (capric acid ≠ lauric acid)
     best = None
-    for d, rows in _cc(idx)["bydate"].items():
-        if not (lo <= (d or "") <= hi):
+    cc = _cc(idx)
+    if "bysup" not in cc:   # 공급사 → [(통관일, 줄)] — 공급사 이름 비교는 공급사마다 한 번만
+        bysup = {}
+        for d0, rows0 in cc["bydate"].items():
+            for x0 in rows0:
+                bysup.setdefault(x0["supplier"] or "", []).append((d0 or "", x0))
+        cc["bysup"] = bysup
+    for sup, rows in cc["bysup"].items():
+        if not any(_sup_same(w, sup) or w[:4].lower() in sup.lower() for w in words):
             continue
-        for x in rows:
-            if not any(_sup_same(w, x["supplier"] or "") or w[:4].lower() in (x["supplier"] or "").lower() for w in words):
+        for d, x in rows:
+            if not (lo <= d <= hi):
                 continue
-            r = difflib.SequenceMatcher(None, key, core(x["item"]) or _item_key(item_base(x["item"]))).ratio()
-            if toks & {t for t in re.findall(r"[a-z가-힣]{4,}", item_base(x["item"]).lower()) if t not in common}:
-                r = max(r, 0.75)
+            rk = (key, x["item"])
+            r = rmemo.get(rk)
+            if r is None:   # 같은 두 이름 비교는 한 번만
+                r = difflib.SequenceMatcher(None, key, core(x["item"]) or _item_key(item_base(x["item"]))).ratio()
+                if toks & {t for t in re.findall(r"[a-z가-힣]{4,}", item_base(x["item"]).lower()) if t not in common}:
+                    r = max(r, 0.75)
+                rmemo[rk] = r
             if r >= 0.7:
                 score = (round(r, 1), d if d <= sale_date else "")   # 비슷한 정도, 그다음 판매 전 가장 최근 통관
                 if not best or score > best[0]:
@@ -6429,11 +6451,13 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
             g["suppliers"].append(x["supplier"])
         g["first"], g["last"] = min(g["first"], x["date"]), max(g["last"], x["date"])
     low = {n.lower(): n for n in names}
+    top = {k for k, _ in sorted(groups.items(), key=lambda kv: -kv[1]["amount"])[:150]}   # 후보 이름 찾기는 느려서 금액 큰 품목만
     for k, g in groups.items():
         g["cat"] = max(g["cats"], key=g["cats"].get)
         same = re.findall(r"그 원가계산서 품목: ([^)]*)", g["reason"])
         sug = [t.strip() for t in same[0].split(",")] if same else []
-        sug += [low[m] for m in difflib.get_close_matches(item_base(g["item"]).lower(), list(low), n=6, cutoff=0.5)]
+        if k in top:
+            sug += [low[m] for m in difflib.get_close_matches(item_base(g["item"]).lower(), list(low), n=6, cutoff=0.5)]
         g["suggest"] = list(dict.fromkeys(x for x in sug if x))[:6]
         # 📄 붙일 원가계산서 후보: 같은 품목(연결 포함) 원가계산서, 없으면 매입처 칸 통관일 ±15일의 원가계산서 — 날짜 가까운 순
         ref = (g["lines"][0]["customs"] if g.get("lines") and g["lines"][0]["customs"] else g["first"])

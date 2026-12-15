@@ -3752,7 +3752,10 @@ async function drawLedgerCheck(year) {
 async function drawCostCheck(year) {
   const box = $('#pfCheck'); if (!box) return;
   const cc = state.cc ||= {tol: 1, miss: false};
-  const d = await api(`/api/costs/check?year=${year}&tol=${cc.tol}`);
+  let d;
+  try { d = await api(`/api/costs/check?year=${year}&tol=${cc.tol}`); }
+  catch (err) { box.innerHTML = `<div class="down">원가 체크를 불러오지 못했습니다: ${esc(err.message)} <button class="btn sm" id="ccRetry">다시 시도</button></div>`;
+    $('#ccRetry').onclick = () => drawCostCheck(year); return; }
   box.classList.remove('muted');
   const pct = v => `${v > 0 ? '+' : ''}${v.toFixed(1)}%`;
   const ob = state.me.role === 'admin' ? await api('/api/costs/outbox?all=1').catch(() => []) : [];
