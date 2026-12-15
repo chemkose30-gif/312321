@@ -6354,6 +6354,14 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         ignore = cost_ignore(c)
         skip_sup = cost_skip_sup(c)
         links = cost_line_links(c)
+        # 이카운트 판매(거래명세서)에 적힌 통관일자 — 일계장 매입처 칸에 날짜가 없을 때 씀. (날짜, 거래처, 품목) → 통관일자 칸
+        ec_lot, ec_n, ec_has = {}, 0, 0
+        for q in c.execute("SELECT q.quote_date, q.customer_name, i.name, i.lot FROM quote_items i JOIN quotes q ON q.id = i.quote_id"
+                           " WHERE substr(q.quote_date, 1, 4) = ?", (str(year),)):
+            ec_n += 1
+            if re.search(r"\d{6}", q["lot"] or ""):
+                ec_has += 1
+                ec_lot.setdefault((q["quote_date"][:10], _norm_company(q["customer_name"]), _item_key(item_base(q["name"]))), q["lot"])
         sheet_rows = {}
         for r in c.execute("SELECT * FROM cost_sheets"):
             sheet_rows.setdefault(r["filename"], []).append(dict(r))
@@ -6371,6 +6379,12 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
             n_ignored += 1
             continue
         hit = None
+        r["ec_lot"] = ""
+        if not re.search(r"(?<!\d)\d{6}(?!\d)", r["supplier"] or ""):
+            el = ec_lot.get((r["date"], _norm_company(r["customer"]), _item_key(item_base(r["item"]))))
+            if el:   # 일계장 매입처에 통관일이 없으면 이카운트 통관일자로
+                r["ec_lot"] = el
+                r = {**r, "supplier": f"{r['supplier']} {el}".strip()}
         lk = links.get(_line_key(r["date"], r["item"], r["supplier"]))
         if lk:   # 사람이 이 줄에 붙여 둔 원가계산서
             rows_l = sheet_rows.get(lk["filename"]) or []
@@ -6382,7 +6396,8 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         if not hit:
             why = cost_miss_reason(idx, r["item"], r["date"], r["supplier"])
             missing.append({"date": r["date"], "company": r["company"], "item": r["item"], "customer": r["customer"],
-                            "supplier": r["supplier"], "buy_price": r["buy_price"], "qty": r["qty"], "reason": why, "cat": _miss_cat(why)})
+                            "supplier": r["supplier"], "buy_price": r["buy_price"], "qty": r["qty"], "reason": why, "cat": _miss_cat(why),
+                            "ec_lot": r["ec_lot"]})
             continue
         pct = (r["buy_price"] - hit["landed"]) / hit["landed"] * 100 if hit["landed"] else 0
         if abs(pct) >= tol:
@@ -6406,6 +6421,7 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
         m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)", x["supplier"] or "")   # 일계장 매입처 칸의 통관일 (예: LYS 260915)
         if len(g.setdefault("lines", [])) < 60:
             g["lines"].append({"date": x["date"], "company": x["company"], "customer": x["customer"], "supplier": x["supplier"],
+                               "ec_lot": x.get("ec_lot", ""),
                                "customs": f"20{m[1]}-{m[2]}-{m[3]}" if m else "", "qty": x["qty"], "buy_price": x["buy_price"],
                                "reason": x["reason"]})
         g["cats"][x["cat"]] = g["cats"].get(x["cat"], 0) + 1
@@ -6453,7 +6469,8 @@ def costs_check(year: int = 0, tol: float = 1.0, user: dict = Depends(current_us
     return {"year": year, "years": years, "sheets": n_sheets[0], "first": n_sheets[2], "last": n_sheets[1],
             "items": len(idx), "ok": ok, "diff": diff[:500], "missing": missing[:500], "n_diff": len(diff),
             "n_missing": len(missing), "tol": tol, "groups": grouped[:400], "cats": cats, "n_ignored": n_ignored,
-            "ignored": list(ignore.values()), "aliases": cost_alias_list(), "skip_sup": skip_sup, "n_domestic": n_domestic}
+            "ignored": list(ignore.values()), "aliases": cost_alias_list(), "skip_sup": skip_sup, "n_domestic": n_domestic,
+            "ec_lines": ec_n, "ec_has_lot": ec_has}
 
 
 def cost_alias_list() -> list:
