@@ -3758,7 +3758,7 @@ def _xls_rows(filename: str, data: bytes) -> list:
     return read_xlsx_values(data, next((n for n in names if "원가" in n), names[0]))
 
 
-_COST_FN_SUP = [re.compile(r"\(\s*([^()]+?)\s*-\s*(?:sea|air|fedex|fed ex|dhl|ups|courier|ems|tnt|truck|rail|특송|항공|해상)[^()]*\)", re.I),
+_COST_FN_SUP = [re.compile(r"\(\s*([^()\-]+?)\s*-\s*[가-힣 ]{0,8}(?:sea|air|fedex|fed ex|dhl|ups|courier|ems|tnt|truck|rail|특송|항공|해상)[^()]*\)", re.I),
                 re.compile(r"^원가계산_(.+?)-(?:Sea|Air|Courier)-", re.I)]
 
 
@@ -3842,6 +3842,17 @@ def parse_cost_sheet(filename: str, data: bytes) -> dict:
     for it in out["items"]:
         if not it["landed"]:
             it["landed"] = it["unit_krw"]
+    # 엔화 원가계산서는 환율이 100엔 기준(예: 903.43)이라 원화 단가 칸이 100배(예: 14,762,047)로 계산돼 있고
+    # 실제 단가는 아래 표의 '÷100' 칸(147,729)에 있음 → 외화 칸이 JPY 이고 원화 ≈ 외화 × 환율(100엔 기준)이면 100으로 나눔
+    jpy = fx_col is not None and "jpy" in (h1[fx_col] or "").replace(" ", "").lower()
+    rate = out["rate"] or 0
+    for it in out["items"]:
+        fx, krw = it["unit_fx"], it["unit_krw"]
+        if jpy and fx and krw and rate > 100 and abs(krw - fx * rate) < abs(krw - fx * rate / 100):
+            it["unit_krw"] = round(krw / 100)
+            if it["landed"]:
+                it["landed"] = round(it["landed"] / 100)
+            out["jpy100"] = True
     return out
 
 
@@ -4790,7 +4801,7 @@ def cost_date_fix():
 def cost_supplier_fix():
     try:
         with db() as c:
-            if get_setting(c, "cost_sup_fix_v", "") == "1":
+            if get_setting(c, "cost_sup_fix_v", "") == "2":   # 2: '(NHU-인천항sea)' 도
                 return
             n = 0
             for fn, sup in c.execute("SELECT DISTINCT filename, supplier FROM cost_sheets").fetchall():
@@ -4798,7 +4809,7 @@ def cost_supplier_fix():
                 if fs and fs != sup:
                     c.execute("UPDATE cost_sheets SET supplier = ? WHERE filename = ?", (fs, fn))
                     n += 1
-            set_setting(c, "cost_sup_fix_v", "1")
+            set_setting(c, "cost_sup_fix_v", "2")
         print(f"[cost] 원가계산서 공급사를 파일 이름으로 바로잡음: {n}개", flush=True)
     except Exception as e:
         print(f"[cost] 공급사 바로잡기 실패: {e}", flush=True)
@@ -4857,7 +4868,8 @@ def settle_auto_soon():
 def costs_known(user: dict = Depends(upload_user)):
     """이미 올라온(또는 원가계산서가 아니라 못 읽은) 원가계산서 파일 이름 — 사무실 PC 가 새 파일만 올리게."""
     with db() as c:
-        names = {r[0] for r in c.execute("SELECT DISTINCT filename FROM cost_sheets")}
+        # 1kg 에 100만 원이 넘게 읽힌 원가계산서(엔화 100엔 기준 환율 때문에 100배로 읽힘)는 빼서 폴더 올리기 때 다시 읽게
+        names = {r[0] for r in c.execute("SELECT filename FROM cost_sheets GROUP BY filename HAVING MAX(COALESCE(landed, 0)) < 1000000")}
         names |= set(json.loads(get_setting(c, "cost_bad_files", "{}") or "{}"))
     return [urllib.parse.quote(n) for n in names]
 
