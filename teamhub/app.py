@@ -11441,6 +11441,8 @@ def case_cost_status(c, since_days: int = 400) -> list:
     for x in sheets:
         x["od"] = datetime.strptime(x["date"], "%Y-%m-%d").toordinal()
     sup_alias = cost_sup_alias(c)
+    _case_auto_table(c)
+    case_auto = {r["path"]: dict(r) for r in c.execute("SELECT * FROM case_auto")}
     out = []
     for cs in case_folders(c):
         folder, sup = cs["folder"], cs["supplier"]
@@ -11466,7 +11468,10 @@ def case_cost_status(c, since_days: int = 400) -> list:
             note.append("아직 선적·통관 전")
         elif d and (today - d).days <= 30:
             note.append(f"통관 {(today - d).days}일 전 — 아직 원가계산서를 안 만들었을 수 있음")
-        if best and (best_hit > 0 or not names):
+        auto0 = case_auto.get(cs["path"])
+        if best and auto0 and auto0["status"] == "auto" and best["filename"] == auto0["cost_filename"]:
+            status = "none"          # 자동으로 만든 것 — 확인 전이라 '확인 필요' 로 보여 줌 (아래에서 auto 로)
+        elif best and (best_hit > 0 or not names):
             status = "ok"
         elif best:
             status = "item_diff"
@@ -11482,7 +11487,12 @@ def case_cost_status(c, since_days: int = 400) -> list:
                 if prev:
                     p_ = max(prev, key=lambda x: x["od"])
                     note.append(f"같은 품목 예전 원가계산서는 있음: {p_['date']} ({p_['filename']}) — 이번 건은 아직 안 만든 것으로 보임")
-        out.append({"supplier": sup, "folder": folder, "date": cs["date"], "items": names, "status": status,
+        auto = case_auto.get(cs["path"])
+        if auto and auto["status"] == "auto" and status != "ok":
+            status = "auto"
+        out.append({"path": cs["path"], "supplier": sup, "folder": folder, "date": cs["date"], "items": names, "status": status,
+                    "auto_file": auto["cost_filename"] if auto else "", "auto_error": auto["error"] if auto else "",
+                    "skip_hint": bool(re.search(r"PSS|샘플|목록\s*통관|sample|선적\s*전|출고\s*전", folder, re.I)) or d is None,
                     "sheet": best["filename"] if best and status != "none" else "", "note": " · ".join(note)})
     out.sort(key=lambda x: x["date"] or "", reverse=True)
     return out
@@ -11496,7 +11506,148 @@ def costs_cases(days: int = 400, user: dict = Depends(current_user)):
             raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
         rows = case_cost_status(c, days)
     miss = [r for r in rows if r["status"] != "ok"]
-    return {"total": len(rows), "ok": len(rows) - len(miss), "missing": miss}
+    return {"total": len(rows), "ok": len(rows) - len(miss), "missing": miss, "ai": ai_mail.enabled(), "running": CASE_LOCK.locked()}
+
+
+def _case_auto_table(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS case_auto (path TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT '',
+        cost_filename TEXT NOT NULL DEFAULT '', extract TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)""")
+
+
+CASE_LOCK = threading.Lock()
+
+
+def _case_files(c, path: str) -> list:
+    """통관서류 건 폴더에서 원가계산서에 쓸 서류 (필증 먼저, 인보이스·송금증·정산서 등) + 같은 건 정산서 PDF."""
+    cs = next((x for x in case_folders(c) if x["path"] == path), None)
+    if not cs:
+        raise HTTPException(404, "통관서류 폴더를 찾지 못했습니다.")
+    skip = re.compile(r"사진|라벨|label|msds|sds|coa|성적서|확인증|spec|규격", re.I)
+    files = [f for f in cs["files"] if f["kind"] in ("decl", "other") and not skip.search(f["name"])]
+    order = lambda f: (0 if f["kind"] == "decl" else 1 if re.search(r"invoice|인보이스|c\.?i\b", f["name"], re.I) else
+                       2 if re.search(r"송금|remit|외국환", f["name"], re.I) else 3)
+    files.sort(key=order)
+    out, size = [], 0
+    for n, b in _imp_doc_files([f["id"] for f in files[:8]], tag=False):
+        if size + len(b) > 18 * 1024 * 1024:
+            break
+        size += len(b)
+        out.append((n, b))
+    # 같은 건의 정산서(통관수수료) — 같은 공급사, 폴더 날짜 −5~+40일, 청구서 말고 정산서
+    try:
+        d = datetime.strptime(cs["date"], "%Y-%m-%d")
+        for s_ in _settle_match(c):
+            if s_["kind"] != "settle" or not s_["doc_date"] or not _sup_same(s_["supplier"], cs["supplier"]):
+                continue
+            gap = (datetime.strptime(s_["doc_date"], "%Y-%m-%d") - d).days
+            f = SETTLE_DIR / f"{s_['id']}.pdf"
+            if -5 <= gap <= 40 and f.exists() and size + f.stat().st_size <= 22 * 1024 * 1024:
+                out.append((f"정산서_{s_['filename'].split('/')[-1]}", f.read_bytes()))
+                break
+    except ValueError:
+        pass
+    if not out:
+        raise HTTPException(400, "이 폴더에 원가계산서를 만들 서류(수입신고필증·인보이스)가 없습니다.")
+    return out, cs
+
+
+def case_read(path: str) -> dict:
+    """통관서류 건 폴더의 서류를 AI 로 읽어 원가계산서 입력값 (한 번 읽으면 저장)."""
+    with db() as c:
+        _case_auto_table(c)
+        row = c.execute("SELECT extract FROM case_auto WHERE path = ?", (path,)).fetchone()
+        if row and row["extract"]:
+            return json.loads(row["extract"])
+        files, cs = _case_files(c, path)
+    blocks = [b for b in (_ai_file_block(n, d) for n, d in files) if b]
+    with AI_LOCK:
+        r = ai_mail.extract_costs(blocks)
+    if not r.get("supplier"):
+        r["supplier"] = cs["supplier"]
+    has_settle = any(n.startswith("정산서_") for n, _ in files)
+    r["notes"] = ((r.get("notes") or "") + f" (읽은 서류: {', '.join(n for n, _ in files)})"
+                  + ("" if has_settle else " — 정산서가 없어 통관수수료(운송료·창고료 등)가 빠졌을 수 있음")).strip()
+    with db() as c:
+        c.execute("INSERT INTO case_auto (path, status, extract, error, updated_at) VALUES (?, 'read', ?, '', ?)"
+                  " ON CONFLICT(path) DO UPDATE SET extract = excluded.extract, error = '', updated_at = excluded.updated_at",
+                  (path, json.dumps(r, ensure_ascii=False), now()))
+    return r
+
+
+@app.post("/api/costs/cases/read")
+async def costs_case_read(body: dict, user: dict = Depends(current_user)):
+    """🤖 이 통관 건의 서류를 AI 로 읽어 원가계산서 칸을 채움 (창에서 확인하고 저장)."""
+    path = str(body.get("path") or "")
+    with db() as c:
+        if not can_see_cost(c, user):
+            raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
+        if body.get("again"):
+            _case_auto_table(c)
+            c.execute("UPDATE case_auto SET extract = '' WHERE path = ?", (path,))
+    if not ai_mail.enabled():
+        raise HTTPException(400, "AI 키가 없어 서류를 읽을 수 없습니다.")
+    try:
+        r = await asyncio.to_thread(case_read, path)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, f"서류를 읽지 못했습니다: {e}")
+    body2 = settle_body(r)      # 송금 폴더 이름의 송금환율·송금전신료·외화 비용을 반영한 값으로 창을 채움
+    return {**r, "remit_date": body2.remit_date, "remit_rate": body2.remit_rate,
+            "fees": [{"name": f.name, "amount": f.amount, "amount_fx": f.amount_fx} for f in body2.fees]}
+
+
+def case_auto_run(paths: list):
+    """고른 통관 건마다 AI 로 읽어 원가계산서를 자동 작성(확인 필요)."""
+    if not CASE_LOCK.acquire(blocking=False):
+        return
+    made = []
+    try:
+        for p_ in paths[:60]:
+            try:
+                r = case_read(p_)
+                body = settle_body(r)
+                res = cost_compute(body)
+                with db() as c:
+                    cost_save(c, body, res)
+                    c.execute("UPDATE case_auto SET status = 'auto', cost_filename = ?, error = '', updated_at = ? WHERE path = ?",
+                              (res["filename"], now(), p_))
+                made.append(f"{body.supplier} {body.customs_date[5:]}")
+            except Exception as e:
+                msg = e.detail if isinstance(e, HTTPException) else str(e)
+                with db() as c:
+                    c.execute("INSERT INTO case_auto (path, status, error, updated_at) VALUES (?, 'error', ?, ?)"
+                              " ON CONFLICT(path) DO UPDATE SET status = 'error', error = excluded.error, updated_at = excluded.updated_at",
+                              (p_, str(msg)[:300], now()))
+        if made:
+            with db() as c:
+                for u in c.execute("SELECT id FROM users WHERE role = 'admin' AND active = 1"):
+                    notify(c, u["id"], f"🧮 통관서류로 원가계산서 자동 작성 {len(made)}건: {', '.join(made[:4])}{' 외' if len(made) > 4 else ''}"
+                                       " — 송금환율·통관수수료 확인 필요 (이익분석 → 원가 체크 → 📦)")
+    finally:
+        CASE_LOCK.release()
+
+
+@app.post("/api/costs/cases/auto")
+def costs_case_auto(body: dict, user: dict = Depends(admin_user)):
+    paths = [str(p_) for p_ in (body.get("paths") or []) if p_][:60]
+    if not paths:
+        raise HTTPException(400, "만들 건이 없습니다.")
+    if not ai_mail.enabled():
+        raise HTTPException(400, "AI 키가 없어 서류를 읽을 수 없습니다.")
+    if CASE_LOCK.locked():
+        raise HTTPException(409, "이미 자동 작성 중입니다.")
+    threading.Thread(target=case_auto_run, args=(paths,), daemon=True).start()
+    return {"ok": True, "n": len(paths)}
+
+
+@app.post("/api/costs/cases/confirm")
+def costs_case_confirm(body: dict, user: dict = Depends(current_user)):
+    """자동 작성한 원가계산서를 확인·저장했으면 '확인 필요' 에서 뺌."""
+    with db() as c:
+        _case_auto_table(c)
+        c.execute("UPDATE case_auto SET status = 'done', updated_at = ? WHERE path = ?", (now(), str(body.get("path") or "")))
+    return {"ok": True}
 
 
 # ---- 💬 AI 채팅: TeamHub 자료를 말로 물어보기 (AI 는 데이터베이스를 읽기만)
