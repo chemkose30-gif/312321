@@ -11412,6 +11412,93 @@ def customs_doc_file(src: str, sid: int, _: dict = Depends(current_user)):
         raise HTTPException(404, "파일이 없습니다.")
     return Response(content=p.read_bytes(), media_type="application/pdf")
 
+# ---- 📦 통관 건(통관서류 폴더) ↔ 원가계산서 맞추기: 통관서류는 있는데 원가계산서가 없는 건 찾기
+_CASE_WORDS = re.compile(r"\b(?:N-?DG|DG|PSS|by\s+sea|by\s+air|FCC|Tin)\b|\d+\s*월(?:\s*\d+\s*일)?|\d*\s*공장|\d\s*공\b|\d+\s*종|"
+                         r"식|향|서울|재고|추가|신규|블렌티드|납기|샘플|통관|목록|유상|선적|전|외|용", re.I)
+_CASE_NUM = re.compile(r"(?<!\S)[\d.,]+\s*(?:kg|g|l|ml|ea)?(?!\S)", re.I)   # 따로 떨어진 숫자·중량만 (2,3,5,6-… 은 그대로)
+
+
+def _case_item_names(items: str) -> list:
+    """'DG, Allyl heptanoate 360kg, L-borneol 200kg' → ['Allyl heptanoate', 'L-borneol'] (2-trans,4-trans-… 처럼 이름 안 쉼표는 그대로)."""
+    t = re.sub(r"\((?:[^()]*CAS[^()]*|[A-Z]\d{2,4}\b[^()]*)\)", " ", items or "", flags=re.I)   # (D009, CAS No. …) 같은 괄호 속은 뺌
+    out = []
+    for part in re.split(r",\s+|\s*\+\s*|\s/\s|→", t):
+        x = _CASE_NUM.sub(" ", _CASE_WORDS.sub(" ", part))
+        x = re.sub(r"\s+", " ", x).strip(" -_,.")
+        if len(re.sub(r"[^A-Za-z가-힣]", "", x)) >= 3:
+            out.append(x)
+    return out
+
+
+def case_cost_status(c, since_days: int = 400) -> list:
+    """통관서류 건 폴더마다 원가계산서가 있는지: 같은 회사(공급사 이름 표기가 달라도) · 통관일 ±15일 · 품목 이름."""
+    today = datetime.now()
+    sheets = {}
+    for r in c.execute("SELECT filename, supplier, customs_date, item FROM cost_sheets"):
+        sh = sheets.setdefault(r["filename"], {"filename": r["filename"], "supplier": r["supplier"], "date": r["customs_date"], "items": []})
+        sh["items"].append(r["item"])
+    sheets = [x for x in sheets.values() if _valid_date(x["date"])]
+    for x in sheets:
+        x["od"] = datetime.strptime(x["date"], "%Y-%m-%d").toordinal()
+    sup_alias = cost_sup_alias(c)
+    out = []
+    for cs in case_folders(c):
+        folder, sup = cs["folder"], cs["supplier"]
+        try:
+            d = datetime.strptime(cs["date"], "%Y-%m-%d")
+        except ValueError:
+            d = None
+        if d and (today - d).days > since_days:
+            continue
+        names = _case_item_names(cs["items"])
+        sups = [sup] + [v for k, v in sup_alias.items() if _sup_same(k, sup)]
+        near = [x for x in sheets if d and abs(x["od"] - d.toordinal()) <= 15
+                and any(_sup_same(s_, x["supplier"]) or _sup_same(s_, cost_file_supplier(x["filename"]) or "") for s_ in sups)]
+        best, best_hit = None, -1
+        for x in near:
+            hit = sum(1 for n in names if any(_item_same(n, it) for it in x["items"]))
+            if hit > best_hit:
+                best, best_hit = x, hit
+        note = []
+        if re.search(r"PSS|샘플|목록\s*통관|sample", folder, re.I):
+            note.append("샘플·PSS·목록통관 — 원가계산서를 안 만드는 경우가 많음")
+        if re.search(r"선적\s*전|출고\s*전", folder) or (d is None):
+            note.append("아직 선적·통관 전")
+        elif d and (today - d).days <= 30:
+            note.append(f"통관 {(today - d).days}일 전 — 아직 원가계산서를 안 만들었을 수 있음")
+        if best and (best_hit > 0 or not names):
+            status = "ok"
+        elif best:
+            status = "item_diff"
+            note.insert(0, f"같은 공급사·날짜 원가계산서는 있는데 품목이 다름: {best['filename']} ({', '.join(best['items'][:4])})")
+        else:
+            status = "none"
+            other = [x for x in sheets if d and abs(x["od"] - d.toordinal()) <= 15 and any(_item_same(n, it) for n in names for it in x["items"])]
+            if other:
+                note.insert(0, f"품목·날짜가 맞는 원가계산서가 다른 공급사 이름으로 있음: {other[0]['filename']} (공급사 '{other[0]['supplier']}')")
+            elif d:   # 같은 공급사·품목의 예전 원가계산서 (이번 건은 아직 안 만든 것)
+                prev = [x for x in sheets if x["od"] < d.toordinal() - 15 and any(_sup_same(s_, x["supplier"]) for s_ in sups)
+                        and any(_item_same(n, it) for n in names for it in x["items"])]
+                if prev:
+                    p_ = max(prev, key=lambda x: x["od"])
+                    note.append(f"같은 품목 예전 원가계산서는 있음: {p_['date']} ({p_['filename']}) — 이번 건은 아직 안 만든 것으로 보임")
+        out.append({"supplier": sup, "folder": folder, "date": cs["date"], "items": names, "status": status,
+                    "sheet": best["filename"] if best and status != "none" else "", "note": " · ".join(note)})
+    out.sort(key=lambda x: x["date"] or "", reverse=True)
+    return out
+
+
+@app.get("/api/costs/cases")
+def costs_cases(days: int = 400, user: dict = Depends(current_user)):
+    """통관서류 건 폴더 중 원가계산서가 없는 것 (이유 짐작과 함께)."""
+    with db() as c:
+        if not can_see_cost(c, user):
+            raise HTTPException(403, "이익 분석은 관리자만 볼 수 있습니다.")
+        rows = case_cost_status(c, days)
+    miss = [r for r in rows if r["status"] != "ok"]
+    return {"total": len(rows), "ok": len(rows) - len(miss), "missing": miss}
+
+
 # ---- 💬 AI 채팅: TeamHub 자료를 말로 물어보기 (AI 는 데이터베이스를 읽기만)
 import ai_chat
 
@@ -11425,6 +11512,16 @@ def _ai_table(c):
         error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
     if "prefix" not in {r[1] for r in c.execute("PRAGMA table_info(ai_chats)")}:
         c.execute("ALTER TABLE ai_chats ADD COLUMN prefix TEXT NOT NULL DEFAULT ''")   # 대화마다 처음 만든 시스템 글·도구
+
+
+def _ai_case_status(inp: dict) -> dict:
+    with db() as c:
+        rows = case_cost_status(c, int(inp.get("days") or 400))
+    sup = (inp.get("supplier") or "").strip()
+    if sup:
+        rows = [r for r in rows if _sup_same(sup, r["supplier"]) or sup.lower() in r["supplier"].lower()]
+    miss = [r for r in rows if r["status"] != "ok"]
+    return {"cases": len(rows), "with_cost_sheet": len(rows) - len(miss), "missing": miss[:150]}
 
 
 def _ai_extra_tools(user: dict, can_cost: bool) -> dict:
@@ -11441,7 +11538,18 @@ def _ai_extra_tools(user: dict, can_cost: bool) -> dict:
                     "supplier": {"type": "string", "description": "일계장 매입처 칸 그대로 (예: 'ZJC 260807')"},
                     "purpose": {"type": "string", "description": "무엇을 알아보려는지 한 줄"}},
                     "required": ["item", "date", "supplier", "purpose"], "additionalProperties": False}, "strict": True},
-        "run": lambda inp: costs_why(item=inp.get("item", ""), date=inp.get("date", ""), supplier=inp.get("supplier", ""), user=user)}}
+        "run": lambda inp: costs_why(item=inp.get("item", ""), date=inp.get("date", ""), supplier=inp.get("supplier", ""), user=user)},
+        "case_cost_status": {
+            "def": {"name": "case_cost_status",
+                    "description": "통관서류 건 폴더(공급사/YYMMDD (품목…))마다 원가계산서가 있는지 TeamHub 규칙(같은 회사 — 공급사 이름 표기가 달라도, "
+                                   "통관일 ±15일, 품목 이름 비교)으로 확인합니다. '원가계산서 없는 통관 건' 질문에는 run_sql 로 직접 맞추지 말고 이것을 쓰세요. "
+                                   "결과의 status: ok(있음) / item_diff(같은 공급사·날짜 원가계산서는 있는데 품목이 다름) / none(없음), note 에 짐작되는 이유.",
+                    "input_schema": {"type": "object", "properties": {
+                        "days": {"type": "integer", "description": "최근 며칠 안의 건만 (기본 400)"},
+                        "supplier": {"type": "string", "description": "공급사 이름으로 거르기 (없으면 빈 글자)"},
+                        "purpose": {"type": "string", "description": "무엇을 알아보려는지 한 줄"}},
+                        "required": ["days", "supplier", "purpose"], "additionalProperties": False}, "strict": True},
+            "run": lambda inp: _ai_case_status(inp)}}
 
 
 @app.get("/api/ai/chats")
