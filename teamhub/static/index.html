@@ -4231,7 +4231,7 @@ async function openCostMake(after, prefill, settleId) {
       <div><label>회사</label><select name="company"><option>이알씨</option><option>켐코스</option></select></div>
       <div><label>입고예정에서 불러오기 <small class="muted">(최근 90일)</small></label><select id="cmShip"><option value="">— 고르기 —</option>${def.shipments.map((x, i) => `<option value="${i}">${esc((x.cs_cleared_at || x.eta || '').slice(0, 10))} · ${esc(x.supplier || '')} · ${esc(x.item)} ${x.qty ? fmtQty(x.qty) + (x.unit || '') : ''}</option>`).join('')}</select></div>
       <div><label>공급사 (○○社) *</label><input name="supplier" required placeholder="예: Fengle"></div>
-      <div><label>운송 / INVOICE NO.</label><div class="row" style="flex-wrap:nowrap"><select name="mode" style="max-width:90px"><option>Sea</option><option>Air</option><option>Courier</option></select><input name="invoice" placeholder="INVOICE NO."></div></div>
+      <div><label>운송 / INVOICE NO.</label><div class="row" style="flex-wrap:nowrap"><select name="mode" style="max-width:90px"><option>Sea</option><option>Air</option><option>Fedex</option><option>UPS</option><option>DHL</option><option>Courier</option></select><input name="invoice" placeholder="INVOICE NO."></div></div>
       <div><label>송금일 · 송금환율 *</label><div class="row" style="flex-wrap:nowrap"><input type="date" name="remit_date" required><input name="remit_rate" class="num" inputmode="decimal" placeholder="1467.13" required style="max-width:110px"></div></div>
       <div><label>통화 · 송금 메모</label><div class="row" style="flex-wrap:nowrap"><select name="currency" style="max-width:90px"><option>USD</option><option>EUR</option><option>GBP</option><option>JPY</option><option>CNY</option><option>CHF</option></select><input name="remit_note" placeholder="사전 송금 ok / 사후 송금 ok"></div></div>
       <div><label>통관일 · 통관 기준환율 *</label><div class="row" style="flex-wrap:nowrap"><input type="date" name="customs_date" required><input name="customs_rate" class="num" inputmode="decimal" placeholder="1477.5" style="max-width:110px"></div></div>
@@ -4312,7 +4312,7 @@ async function openCostMake(after, prefill, settleId) {
         const set = (k, v) => { if (v !== undefined && v !== null && v !== '' && v !== 0 && f[k]) f[k].value = v; };
         set('supplier', d.supplier); set('invoice', d.invoice); set('customs_date', d.customs_date); set('customs_rate', d.customs_rate);
         set('remit_date', d.remit_date || d.customs_date); set('remit_rate', d.remit_rate || d.customs_rate);
-        if (['Sea', 'Air', 'Courier'].includes(d.mode)) f.mode.value = d.mode;
+        if (['Sea', 'Air', 'Fedex', 'UPS', 'DHL', 'Courier'].includes(d.mode)) f.mode.value = d.mode;
         if ([...f.currency.options].some(o => o.value === d.currency)) f.currency.value = d.currency;
         tb.innerHTML = (d.items || []).map(it => itemRow(it)).join('') || itemRow();
         (d.items || []).forEach((it, i) => { const tr = $$('tr', tb)[i]; $('[name=stamp_food]', tr).value = it.stamp_food || ''; $('[name=stamp_chem]', tr).value = it.stamp_chem || ''; });

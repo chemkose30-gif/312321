@@ -3761,7 +3761,7 @@ def _xls_rows(filename: str, data: bytes) -> list:
 
 
 _COST_FN_SUP = [re.compile(r"\(\s*([^()\-]+?)\s*-\s*[가-힣 ]{0,8}(?:sea|air|fedex|fed ex|dhl|ups|courier|ems|tnt|truck|rail|특송|항공|해상)[^()]*\)", re.I),
-                re.compile(r"^원가계산_(.+?)-(?:Sea|Air|Courier)-", re.I)]
+                re.compile(r"^원가계산_(.+?)-(?:Sea|Air|Courier|Fedex|UPS|DHL)-", re.I)]
 
 
 def cost_file_supplier(filename: str) -> str:
@@ -4726,6 +4726,22 @@ def costs_remit(supplier: str = "", customs_date: str = "", items: str = "", cur
     return r or {}
 
 
+COST_MODES = {"sea": "Sea", "air": "Air", "courier": "Courier", "fedex": "Fedex", "ups": "UPS", "dhl": "DHL"}
+_COURIER = re.compile(r"fed\s*ex|\bups\b|\bdhl\b|특송|courier|\bems\b|\btnt\b", re.I)
+
+
+def courier_name(text: str) -> str:
+    """'…(Kamer-UPS)…', 'FedEx 청구서' → 'UPS' / 'Fedex' / 'DHL' / 'Courier' (특송이 아니면 '')."""
+    t = text or ""
+    if re.search(r"fed\s*ex", t, re.I):
+        return "Fedex"
+    if re.search(r"\bups\b", t, re.I):
+        return "UPS"
+    if re.search(r"\bdhl\b", t, re.I):
+        return "DHL"
+    return "Courier" if _COURIER.search(t) else ""
+
+
 def settle_body(r: dict) -> "CostIn":
     """AI 결과 → 원가계산서 입력 (송금일·환율이 없으면 통관일·신고환율로 — '확인 필요')."""
     imp = (r.get("importer") or "").replace(" ", "")
@@ -4738,7 +4754,7 @@ def settle_body(r: dict) -> "CostIn":
         except Exception:
             pass
     return CostIn(company="켐코스" if "켐코스" in imp else "이알씨", supplier=r.get("supplier") or "?",
-                  mode=r.get("mode") if r.get("mode") in ("Sea", "Air", "Courier") else "Sea", invoice=r.get("invoice") or "",
+                  mode=COST_MODES.get(str(r.get("mode") or "").lower().replace(" ", ""), "Sea"), invoice=r.get("invoice") or "",
                   currency=r.get("currency") or "USD", remit_date=r.get("remit_date") or r.get("customs_date") or "",
                   remit_rate=r.get("remit_rate") or r.get("customs_rate") or 0, customs_date=r.get("customs_date") or "",
                   customs_rate=r.get("customs_rate") or 0,
@@ -11464,6 +11480,9 @@ def case_cost_status(c, since_days: int = 400) -> list:
         note = []
         if re.search(r"PSS|샘플|목록\s*통관|sample", folder, re.I):
             note.append("샘플·PSS·목록통관 — 원가계산서를 안 만드는 경우가 많음")
+        cn = courier_name(folder + " " + " ".join(f["name"] for f in cs["files"]))
+        if cn:
+            note.append(f"{cn} 특송 — 관세사 정산서 없음, 특송사 청구서로")
         if re.search(r"선적\s*전|출고\s*전", folder) or (d is None):
             note.append("아직 선적·통관 전")
         elif d and (today - d).days <= 30:
@@ -11525,7 +11544,8 @@ def _case_files(c, path: str) -> list:
     skip = re.compile(r"사진|라벨|label|msds|sds|coa|성적서|확인증|spec|규격", re.I)
     files = [f for f in cs["files"] if f["kind"] in ("decl", "other") and not skip.search(f["name"])]
     order = lambda f: (0 if f["kind"] == "decl" else 1 if re.search(r"invoice|인보이스|c\.?i\b", f["name"], re.I) else
-                       2 if re.search(r"송금|remit|외국환", f["name"], re.I) else 3)
+                       2 if _COURIER.search(f["name"]) or re.search(r"청구|세금계산서|tax", f["name"], re.I) else
+                       3 if re.search(r"송금|remit|외국환", f["name"], re.I) else 4)
     files.sort(key=order)
     out, size = [], 0
     for n, b in _imp_doc_files([f["id"] for f in files[:8]], tag=False):
@@ -11533,8 +11553,12 @@ def _case_files(c, path: str) -> list:
             break
         size += len(b)
         out.append((n, b))
-    # 같은 건의 정산서(통관수수료) — 같은 공급사, 폴더 날짜 −5~+40일, 청구서 말고 정산서
+    # 같은 건의 정산서(통관수수료) — 같은 공급사, 폴더 날짜 −5~+40일, 청구서 말고 정산서.
+    # FedEx·UPS·DHL 특송 건은 관세사 정산서가 없음 — 특송사 청구서(운임·관세·수수료)가 폴더에 있으면 그게 정산서 역할
+    cs["courier"] = courier_name(cs["folder"] + " " + " ".join(f["name"] for f in cs["files"]))
     try:
+        if cs["courier"]:
+            raise ValueError
         d = datetime.strptime(cs["date"], "%Y-%m-%d")
         for s_ in _settle_match(c):
             if s_["kind"] != "settle" or not s_["doc_date"] or not _sup_same(s_["supplier"], cs["supplier"]):
@@ -11565,8 +11589,13 @@ def case_read(path: str) -> dict:
     if not r.get("supplier"):
         r["supplier"] = cs["supplier"]
     has_settle = any(n.startswith("정산서_") for n, _ in files)
-    r["notes"] = ((r.get("notes") or "") + f" (읽은 서류: {', '.join(n for n, _ in files)})"
-                  + ("" if has_settle else " — 정산서가 없어 통관수수료(운송료·창고료 등)가 빠졌을 수 있음")).strip()
+    if cs.get("courier"):
+        r["mode"] = cs["courier"] if cs["courier"] != "Courier" else (r.get("mode") or "Courier")
+        warn = ("" if any(_COURIER.search(n) or re.search(r"청구|세금계산서|tax", n, re.I) for n, _ in files)
+                else f" — {cs['courier']} 특송 건: 특송사 청구서(운임·관세·수수료)가 폴더에 없어 운임 등이 빠졌을 수 있음")
+    else:
+        warn = "" if has_settle else " — 정산서가 없어 통관수수료(운송료·창고료 등)가 빠졌을 수 있음"
+    r["notes"] = ((r.get("notes") or "") + f" (읽은 서류: {', '.join(n for n, _ in files)})" + warn).strip()
     with db() as c:
         c.execute("INSERT INTO case_auto (path, status, extract, error, updated_at) VALUES (?, 'read', ?, '', ?)"
                   " ON CONFLICT(path) DO UPDATE SET extract = excluded.extract, error = '', updated_at = excluded.updated_at",

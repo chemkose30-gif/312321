@@ -139,7 +139,9 @@ COST_SYSTEM = """당신은 향료·화학 원료 수입 회사(이알씨/켐코�
 수입신고필증, 포워더 인보이스, 창고·운송·하역 세금계산서, 납부서, 송금 내역 등 — 스캔본일 수 있음)을 읽고 원가계산서 입력값을 JSON 으로 뽑습니다.
 - doc_type: 관세사 서류의 제목 — "정산서"(실제 쓴 비용 정산) / "청구서"(통관 예상경비 청구) / 둘 다 아니면 "" (첫 서류 기준).
 - importer: 수입자(납세의무자) 회사 이름 (예: "주식회사 이알씨", "주식회사 켐코스").
-- supplier: 해외 공급사 짧은 이름 (예: JIAXING SUNLONG INDUSTRIAL & TRADING → "Sunlong"). mode: "Sea" / "Air" / "Courier".
+- supplier: 해외 공급사 짧은 이름 (예: JIAXING SUNLONG INDUSTRIAL & TRADING → "Sunlong"). mode: "Sea" / "Air" / "Fedex" / "UPS" / "DHL" / "Courier".
+- FedEx·UPS·DHL 특송 건에는 관세사 정산서가 없습니다. 특송사 청구서(인보이스·세금계산서)에 적힌 운임(Freight Charge), 통관·대납 수수료 등을
+  fees 로, 관세는 items 의 duty 로 넣으세요 (수입 부가세는 넣지 않음). mode 는 그 특송사 이름.
 - invoice: 공급사 인보이스 번호(없으면 ""). bl_no: B/L 번호. currency: 결제 통화(USD 등).
 - customs_date: 수입신고 수리일(통관일) YYYY-MM-DD. customs_rate: 수입신고필증의 환율.
 - remit_date / remit_rate: 공급사에 대금을 송금한 날·환율이 서류에 있으면 (없으면 "" / 0).
